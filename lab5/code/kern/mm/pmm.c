@@ -652,3 +652,52 @@ static int get_pgtable_items(size_t left, size_t right, size_t start,
     }
     return 0;
 }
+
+//lab5 function1 2412591 support for sys_pgdir
+// print_pgdir - print the boot page directory and its page tables.
+// The riscv64 port has no x86-style self-mapped VPT/VPD, so walk the Sv39
+// tables directly and group adjacent entries with the same permission.
+void print_pgdir(void)
+{
+    cprintf("-------------------- BEGIN --------------------\n");
+
+    size_t left, right = 0;
+    int perm;
+    while ((perm = get_pgtable_items(0, NPDEENTRY, right, boot_pgdir_va,
+                                     &left, &right)) != 0)
+    {
+        cprintf("PDE(%03x) %016lx-%016lx %016lx %s\n",
+                (unsigned)(right - left), (uintptr_t)left * PDSIZE,
+                (uintptr_t)right * PDSIZE,
+                (uintptr_t)(right - left) * PDSIZE, perm2str(perm));
+
+        for (size_t i = left; i < right; i++)
+        {
+            if (!(boot_pgdir_va[i] & PTE_V))
+            {
+                continue;
+            }
+            // Sv39 允许一级页表项直接作为 1GB 大页叶子，这种表项不是页表指针。
+            if (boot_pgdir_va[i] & (PTE_R | PTE_W | PTE_X))
+            {
+                cprintf("  |-- PTE(001) %016lx-%016lx %016lx %s (1G leaf)\n",
+                        (uintptr_t)i * PDSIZE,
+                        (uintptr_t)(i + 1) * PDSIZE, (uintptr_t)PDSIZE,
+                        perm2str(boot_pgdir_va[i] & PTE_USER));
+                continue;
+            }
+            pte_t *pt = (pte_t *)page2kva(pde2page(boot_pgdir_va[i]));
+            size_t l, r = 0;
+            int pperm;
+            while ((pperm = get_pgtable_items(0, NPTEENTRY, r, pt, &l, &r)) != 0)
+            {
+                cprintf("  |-- PTE(%03x) %016lx-%016lx %016lx %s\n",
+                        (unsigned)(r - l), (uintptr_t)l * PGSIZE,
+                        (uintptr_t)r * PGSIZE,
+                        (uintptr_t)(r - l) * PGSIZE, perm2str(pperm));
+            }
+        }
+    }
+
+    cprintf("--------------------- END ---------------------\n");
+}
