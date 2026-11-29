@@ -176,11 +176,19 @@ void interrupt_handler(struct trapframe *tf) {
     }
 }
 
+//lab5 function1 2412591 update exception_handler
+
 /* exception_handler - 处理异常。
  * 对非法指令与断点异常，按指令实际长度推进 tf->epc 以越过故障指令；
  * 其余异常仅诊断输出，不保证可恢复，也不擅自跳过故障指令。 */
 void exception_handler(struct trapframe *tf) {
     switch (tf->cause) {
+    case CAUSE_USER_ECALL:
+        // 用户态 ecall：先越过这条 4 字节指令，再进入系统调用分发。
+        // 若先分发后推进 epc，进程在系统调用中让出 CPU 后返回时可能重复执行 ecall。
+        tf->epc += 4;
+        syscall();
+        break;
     case CAUSE_ILLEGAL_INSTRUCTION: {
         // 先保存原异常地址用于诊断，再按实际指令长度推进返回地址。
         uintptr_t epc = tf->epc;
@@ -201,9 +209,6 @@ void exception_handler(struct trapframe *tf) {
         break;
     }
 }
-
-//lab5 function1 YOUR CODE update exception_handler
-
 
 static inline void trap_dispatch(struct trapframe *tf)
 {
