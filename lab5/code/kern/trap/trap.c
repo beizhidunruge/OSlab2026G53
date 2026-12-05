@@ -183,30 +183,53 @@ void interrupt_handler(struct trapframe *tf) {
  * 其余异常仅诊断输出，不保证可恢复，也不擅自跳过故障指令。 */
 void exception_handler(struct trapframe *tf) {
     switch (tf->cause) {
-    case CAUSE_USER_ECALL:
-        // 用户态 ecall：先越过这条 4 字节指令，再进入系统调用分发。
-        // 若先分发后推进 epc，进程在系统调用中让出 CPU 后返回时可能重复执行 ecall。
-        tf->epc += 4;
-        syscall();
-        break;
-    case CAUSE_ILLEGAL_INSTRUCTION: {
-        // 先保存原异常地址用于诊断，再按实际指令长度推进返回地址。
-        uintptr_t epc = tf->epc;
-        cprintf("Illegal instruction at 0x%lx\n", (unsigned long)epc);
-        tf->epc = epc + insn_length(epc);
-        break;
-    }
-    case CAUSE_BREAKPOINT: {
-        // 断点可能为 16 位压缩指令或 32 位普通指令，按编码区分长度。
-        uintptr_t epc = tf->epc;
-        cprintf("Breakpoint at 0x%lx\n", (unsigned long)epc);
-        tf->epc = epc + insn_length(epc);
-        break;
-    }
-    default:
-        // 其他异常：仅打印完整 Trap frame，不推进 epc、不修改其他字段。
-        print_trapframe(tf);
-        break;
+        case CAUSE_USER_ECALL:
+            // 用户态 ecall：先越过这条 4 字节指令，再进入系统调用分发。
+            // 若先分发后推进 epc，进程在系统调用中让出 CPU 后返回时可能重复执行 ecall。
+            tf->epc += 4;
+            syscall();
+            break;
+        case CAUSE_STORE_PAGE_FAULT:
+            {
+                int ret = -E_FAULT;
+                // Try to handle the fault as a COW page fault.
+                if (current != NULL && current->mm != NULL) 
+                    ret = do_pgfault(current->mm, (uint32_t)tf->cause, tf->tval);
+                if (ret == 0)
+                {
+                    // The fault is handled.
+                    // Do not advance tf->epc: retry the original store instruction.
+                    break;
+                }
+                print_trapframe(tf);
+                if (!trap_in_kernel(tf) && current != NULL)
+                {
+                    // An invalid user write fault cannot be recovered.
+                    current->flags |= PF_EXITING;
+                    break;
+                }
+                // A failed kernel-mode fault indicates a kernel error.
+                panic("unhandled kernel Store Page Fault: addr = 0x%lx, ret = %d", (unsigned long)tf->tval, ret);
+            }
+            break;
+        case CAUSE_ILLEGAL_INSTRUCTION: {
+            // 先保存原异常地址用于诊断，再按实际指令长度推进返回地址。
+            uintptr_t epc = tf->epc;
+            cprintf("Illegal instruction at 0x%lx\n", (unsigned long)epc);
+            tf->epc = epc + insn_length(epc);
+            break;
+        }
+        case CAUSE_BREAKPOINT: {
+            // 断点可能为 16 位压缩指令或 32 位普通指令，按编码区分长度。
+            uintptr_t epc = tf->epc;
+            cprintf("Breakpoint at 0x%lx\n", (unsigned long)epc);
+            tf->epc = epc + insn_length(epc);
+            break;
+        }
+        default:
+            // 其他异常：仅打印完整 Trap frame，不推进 epc、不修改其他字段。
+            print_trapframe(tf);
+            break;
     }
 }
 

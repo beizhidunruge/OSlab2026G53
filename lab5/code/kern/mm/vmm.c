@@ -390,3 +390,73 @@ bool user_mem_check(struct mm_struct *mm, uintptr_t addr, size_t len, bool write
     }
     return KERN_ACCESS(addr, addr + len);
 }
+
+
+//lab5 challenge1 2412604
+// do_pgfault - handle COW store page fault
+int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
+{
+    int ret = -E_FAULT;
+    uintptr_t la;
+    struct vma_struct *vma;
+    pte_t *ptep;
+    pte_t old_pte;
+    struct Page *page, *npage;
+    int ref;
+    uint32_t perm;
+
+    // Only handle valid user Store Page Fault.
+    if (mm == NULL || mm->pgdir == NULL || error_code != CAUSE_STORE_PAGE_FAULT ||
+        addr < USERBASE || addr >= USERTOP) return -E_FAULT;
+
+    // Find the page containing the faulting address.
+    la = ROUNDDOWN(addr, PGSIZE);
+    lock_mm(mm);
+    // Check whether the address belongs to a writable VMA.
+    vma = find_vma(mm, addr);
+    if (vma == NULL || !(vma->vm_flags & VM_WRITE)) goto out;
+
+    // The page must already exist and be marked as COW.
+    ptep = get_pte(mm->pgdir, la, 0);
+    if (ptep == NULL || !(*ptep & PTE_V) || !(*ptep & PTE_U) || !(*ptep & PTE_COW) || (*ptep & PTE_W)) goto out;
+    
+    old_pte = *ptep;
+    page = pte2page(old_pte);
+    // Check how many mappings refer to this physical page.
+    ref = page_ref(page);
+    if (ref <= 0) goto out;
+    if (ref == 1)
+    {
+        // The page is already exclusively owned.
+        // Restore write permission without copying.
+        *ptep = (old_pte | PTE_W) & ~PTE_COW;
+        tlb_invalidate(mm->pgdir, la);
+        ret = 0;
+        goto out;
+    }
+
+    // The page is still shared. Allocate a private copy.
+    npage = alloc_page();
+    if (npage == NULL)
+    {
+        ret = -E_NO_MEM;
+        goto out;
+    }
+    memcpy(page2kva(npage), page2kva(page), PGSIZE);
+    // Preserve the original user permissions and restore write access.
+    // PTE_COW is not included in PTE_USER.
+    perm = (old_pte & PTE_USER) | PTE_W;
+    perm &= ~PTE_COW;
+    // Replace the old mapping with the new private page.
+    ret = page_insert(mm->pgdir, npage, la, perm);
+    if (ret != 0)
+    {
+        free_page(npage);
+        goto out;
+    }
+    ret = 0;
+
+out:
+    unlock_mm(mm);
+    return ret;
+}
