@@ -395,7 +395,7 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
     // Fork copies every page; share is reserved for a COW implementation.
     (void)share;
 
-    do
+    while(start < end)
     {
         pte_t *ptep = get_pte(from, start, 0);
         if (ptep == NULL)
@@ -407,26 +407,46 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
         if (*ptep & PTE_V)
         {
             struct Page *page = pte2page(*ptep);
-            struct Page *npage = alloc_page();
-            if (npage == NULL)
+            if (share)
             {
-                return -E_NO_MEM;
+                uint32_t perm = *ptep & 0x3FF;
+                // 只有原本可写的页面才需要设置 COW
+                bool write = (perm & PTE_W) != 0;
+                if (write) perm = (perm & ~PTE_W) | PTE_COW;
+
+                // 子进程映射父进程原来的物理页面。page_insert 会增加页面引用计数。
+                int ret = page_insert(to, page, start, perm);
+                if (ret != 0) return ret;
+
+                // 子进程映射成功后，再将父进程页面设置为只读 COW。
+                if (write)
+                {
+                    *ptep = (*ptep & ~PTE_W) | PTE_COW;
+                    tlb_invalidate(from, start);
+                }
             }
-            memcpy(page2kva(npage), page2kva(page), PGSIZE);
-            // Preserve the source permission bits, including its access mode,
-            // without granting anything the source did not have. Any page
-            // table created here is reachable from 'to' and can be reclaimed
-            // by exit_range() if a later page fails.
-            int ret = page_insert(to, npage, start, *ptep & PTE_USER);
-            if (ret != 0)
-            {
-                // page_insert took no reference on failure; drop the new page.
-                free_page(npage);
-                return ret;
+            else {
+                struct Page *npage = alloc_page();
+                if (npage == NULL)
+                {
+                    return -E_NO_MEM;
+                }
+                memcpy(page2kva(npage), page2kva(page), PGSIZE);
+                // Preserve the source permission bits, including its access mode,
+                // without granting anything the source did not have. Any page
+                // table created here is reachable from 'to' and can be reclaimed
+                // by exit_range() if a later page fails.
+                int ret = page_insert(to, npage, start, *ptep & PTE_USER);
+                if (ret != 0)
+                {
+                    // page_insert took no reference on failure; drop the new page.
+                    free_page(npage);
+                    return ret;
+                }
             }
         }
         start += PGSIZE;
-    } while (start != 0 && start < end);
+    }
     return 0;
 }
 

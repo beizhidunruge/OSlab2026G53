@@ -213,8 +213,7 @@ dup_mmap(struct mm_struct *to, struct mm_struct *from)
     while ((le = list_next(le)) != list)
     {
         struct vma_struct *vma = le2vma(le, list_link);
-        struct vma_struct *new_vma =
-            vma_create(vma->vm_start, vma->vm_end, vma->vm_flags);
+        struct vma_struct *new_vma = vma_create(vma->vm_start, vma->vm_end, vma->vm_flags);
         if (new_vma == NULL)
         {
             return -E_NO_MEM;
@@ -227,8 +226,7 @@ dup_mmap(struct mm_struct *to, struct mm_struct *from)
         // freshly allocated destination page (share = 0, no COW). The vma is
         // already linked into 'to', so pages mapped before a failure here are
         // reclaimed with it by the caller's exit_mmap().
-        int ret = copy_range(to->pgdir, from->pgdir, vma->vm_start,
-                             vma->vm_end, 0);
+        int ret = copy_range(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end, 1);
         if (ret != 0)
         {
             return ret;
