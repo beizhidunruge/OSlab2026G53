@@ -397,7 +397,7 @@ put_pgdir(struct mm_struct *mm)
     free_page(kva2page(mm->pgdir));
 }
 
-//lab5 function3 YOUR CODE update copy_mm
+//lab5 function3 2412604 update copy_mm
 static int
 copy_mm(uint32_t clone_flags, struct proc_struct *proc)
 {
@@ -424,7 +424,7 @@ copy_mm(uint32_t clone_flags, struct proc_struct *proc)
     {
         return ret;
     }
-    if (setup_pgdir(mm) != 0)
+    if ((ret = setup_pgdir(mm)) != 0)
     {
         goto bad_mm;
     }
@@ -469,17 +469,13 @@ copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf)
 }
 
 
-//lab5 function3 YOUR CODE
+//lab5 function3 2412604
 int
 do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
 {
-    int ret = -E_NO_FREE_PROC;
+    int ret = -E_NO_MEM;
     struct proc_struct *proc;
     bool intr_flag;
-    if (nr_process >= MAX_PROCESS) {
-        return ret;
-    }
-    ret = -E_NO_MEM;
     if ((proc = alloc_proc()) == NULL) {
         return ret;
     }

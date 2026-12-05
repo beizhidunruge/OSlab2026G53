@@ -202,7 +202,7 @@ out:
     return ret;
 }
 
-//lab5 function3 YOUR CODE
+//lab5 function3 2412604
 // dup_mmap - duplicate from's vma list and page mappings into to
 int
 dup_mmap(struct mm_struct *to, struct mm_struct *from)
@@ -224,11 +224,14 @@ dup_mmap(struct mm_struct *to, struct mm_struct *from)
         insert_vma_struct(to, new_vma);
 
         // Plain fork semantics: every mapped source page is copied into a
-        // freshly allocated destination page (share = 0, no COW).
-        if (copy_range(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end,
-                       0) != 0)
+        // freshly allocated destination page (share = 0, no COW). The vma is
+        // already linked into 'to', so pages mapped before a failure here are
+        // reclaimed with it by the caller's exit_mmap().
+        int ret = copy_range(to->pgdir, from->pgdir, vma->vm_start,
+                             vma->vm_end, 0);
+        if (ret != 0)
         {
-            return -E_NO_MEM;
+            return ret;
         }
     }
     return 0;

@@ -383,7 +383,7 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
 }
 
 
-//lab5 function3 YOUR CODE
+//lab5 function3 2412604
 // copy_range - copy the mapped pages of [start, end) from one page directory to
 // another. Unmapped source pages stay unmapped, so lazily allocated ranges are
 // not materialized by fork.
@@ -417,10 +417,12 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
             // without granting anything the source did not have. Any page
             // table created here is reachable from 'to' and can be reclaimed
             // by exit_range() if a later page fails.
-            if (page_insert(to, npage, start, *ptep & PTE_USER) != 0)
+            int ret = page_insert(to, npage, start, *ptep & PTE_USER);
+            if (ret != 0)
             {
+                // page_insert took no reference on failure; drop the new page.
                 free_page(npage);
-                return -E_NO_MEM;
+                return ret;
             }
         }
         start += PGSIZE;
