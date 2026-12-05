@@ -401,11 +401,56 @@ put_pgdir(struct mm_struct *mm)
 static int
 copy_mm(uint32_t clone_flags, struct proc_struct *proc)
 {
-    // Lab4 only creates kernel threads sharing the boot page table.
-    (void)clone_flags;
-    assert(current->mm == NULL);
-    proc->mm = NULL;
+    struct mm_struct *mm, *oldmm = current->mm;
+
+    // Kernel threads have no user address space and keep the boot page table.
+    if (oldmm == NULL)
+    {
+        return 0;
+    }
+
+    // A shared mm only takes one more reference; the child reuses the parent's
+    // page directory, so no page is copied.
+    if (clone_flags & CLONE_VM)
+    {
+        mm_count_inc(oldmm);
+        proc->mm = oldmm;
+        proc->pgdir = PADDR(oldmm->pgdir);
+        return 0;
+    }
+
+    int ret = -E_NO_MEM;
+    if ((mm = mm_create()) == NULL)
+    {
+        return ret;
+    }
+    if (setup_pgdir(mm) != 0)
+    {
+        goto bad_mm;
+    }
+
+    // dup_mmap walks the parent's vma list, which must stay stable meanwhile.
+    lock_mm(oldmm);
+    ret = dup_mmap(mm, oldmm);
+    unlock_mm(oldmm);
+    if (ret != 0)
+    {
+        goto bad_mmap;
+    }
+
+    mm_count_inc(mm);
+    proc->mm = mm;
+    proc->pgdir = PADDR(mm->pgdir);
     return 0;
+
+bad_mmap:
+    // The partially built address space holds only user mappings; exit_mmap
+    // leaves the kernel mappings copied from boot_pgdir_va untouched.
+    exit_mmap(mm);
+    put_pgdir(mm);
+bad_mm:
+    mm_destroy(mm);
+    return ret;
 }
 
 
@@ -447,22 +492,34 @@ do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
     }
     copy_thread(proc, stack, tf);
 
-    // Publish only a complete thread; preserve the caller's interrupt state.
+    // Publish only a complete process; the authoritative count check and all
+    // pid/list updates share one interrupt-free window.
+    ret = -E_NO_FREE_PROC;
     local_intr_save(intr_flag);
     if (nr_process >= MAX_PROCESS) {
         local_intr_restore(intr_flag);
-        ret = -E_NO_FREE_PROC;
-        goto bad_kstack;
+        goto bad_mm;
     }
     proc->pid = get_pid();
     hash_proc(proc);
-    list_add(&proc_list, &proc->list_link);
-    nr_process++;
+    set_links(proc); // also links parent/children/siblings and counts the proc
     wakeup_proc(proc);
     ret = proc->pid;
     local_intr_restore(intr_flag);
     return ret;
 
+bad_mm:
+    // Release the reference copy_mm() took. A private mm was built solely for
+    // this child and is torn down; a CLONE_VM mm is still owned by the parent.
+    if (proc->mm != NULL) {
+        struct mm_struct *mm = proc->mm;
+        if (mm_count_dec(mm) == 0) {
+            exit_mmap(mm);
+            put_pgdir(mm);
+            mm_destroy(mm);
+        }
+        proc->mm = NULL;
+    }
 bad_kstack:
     put_kstack(proc);
 bad_proc:

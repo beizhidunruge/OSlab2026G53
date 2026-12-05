@@ -383,7 +383,50 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
 }
 
 
-//lab5 function3 YOUR CODE 
+//lab5 function3 YOUR CODE
+// copy_range - copy the mapped pages of [start, end) from one page directory to
+// another. Unmapped source pages stay unmapped, so lazily allocated ranges are
+// not materialized by fork.
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
+{
+    assert(start % PGSIZE == 0 && end % PGSIZE == 0);
+    assert(USER_ACCESS(start, end));
+
+    // Fork copies every page; share is reserved for a COW implementation.
+    (void)share;
+
+    do
+    {
+        pte_t *ptep = get_pte(from, start, 0);
+        if (ptep == NULL)
+        {
+            // No page table exists for this whole PTSIZE-aligned chunk.
+            start = ROUNDDOWN(start + PTSIZE, PTSIZE);
+            continue;
+        }
+        if (*ptep & PTE_V)
+        {
+            struct Page *page = pte2page(*ptep);
+            struct Page *npage = alloc_page();
+            if (npage == NULL)
+            {
+                return -E_NO_MEM;
+            }
+            memcpy(page2kva(npage), page2kva(page), PGSIZE);
+            // Preserve the source permission bits, including its access mode,
+            // without granting anything the source did not have. Any page
+            // table created here is reachable from 'to' and can be reclaimed
+            // by exit_range() if a later page fails.
+            if (page_insert(to, npage, start, *ptep & PTE_USER) != 0)
+            {
+                free_page(npage);
+                return -E_NO_MEM;
+            }
+        }
+        start += PGSIZE;
+    } while (start != 0 && start < end);
+    return 0;
+}
 
 
 //lab4 请补充你在lab4中的代码
