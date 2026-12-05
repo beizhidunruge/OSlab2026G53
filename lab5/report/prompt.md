@@ -370,3 +370,233 @@ static int sys_pgdir(uint64_t arg[]);
 - `yield`、`badarg` 用户程序应能正常通过，分别验证 `sys_yield` 和 `sys_wait` 的参数检查。
 - 最终以集成后的 `make grade` 结果为准；本模块不修改测试代码和评分脚本。
 ````
+
+---
+
+## 功能模块二：创建加载第一个用户进程功能
+
+**负责人：** 2414034-丁欣怡
+
+````markdown
+[PROMPT]
+
+**任务**：修改 `kern/process/proc.c`，完成 Lab5 模块二：在 Lab4 线程创建基础上，创建第一个用户进程、装载 ELF、构造 U 模式返回现场，并等待、回收退出的子进程。
+
+**操作要求**：必须修改实际文件，只补全模块二负责的函数及其私有辅助函数，保留 Lab4 标记和已有框架，不修改模块一、三、其他成员的 COW 实现、测试代码和评分脚本。与模块四共同约定 mm 的释放和父子关系维护。
+
+**输出要求**：使用实际 RV64 Sv39 接口，保留函数签名和 Trap frame 布局；按正常、失败和边界路径实现，区分本地编译、依赖整合、运行验证的实际结果。
+
+[RELY]
+
+**资源与结构：** `proc_struct` 包含 `state/pid/runs/kstack/need_resched/parent/mm/context/tf/pgdir/flags/name/list_link/hash_link/exit_code/wait_state/cptr/yptr/optr`。`mm_struct` 包含 `mmap_list/pgdir/mm_count`；VMA 为 `[vm_start, vm_end)`，具有 `VM_READ/VM_WRITE/VM_EXEC/VM_STACK`。`trapframe` 包含 gpr、status、epc、tval、cause；context.ra/sp 分别用于进入 `forkret` 及定位现场。
+
+**宏与常量：** `ELF_MAGIC`、`ELF_PT_LOAD`、`ELF_PF_R/W/X`、`USER_ACCESS`、`KERN_ACCESS`、`USTACKTOP`、`USTACKSIZE`、`KSTACKSIZE`、`PGSIZE`、`PTE_V/U/R/W/X`、`SSTATUS_SPP/SPIE/SIE`、`SATP_MODE_SV39`、`RISCV_PGSHIFT`、`PROC_NAME_LEN`、`CLONE_VM`、`WT_CHILD`、`PF_EXITING`、`E_INVAL_ELF/E_INVAL/E_NO_MEM/E_BAD_PROC/E_KILLED`。
+
+**可用函数和符号：** `mm_create/mm_map/mm_destroy/mm_count_inc/mm_count_dec`、`setup_pgdir/put_pgdir`、`pgdir_alloc_page/get_pte/page_remove/unmap_range`、`alloc_pages/free_pages/page2kva/PADDR`、`kmalloc/kfree`、`user_mem_check/copy_to_user`、`set_proc_name/find_proc/unhash_proc/remove_links/put_kstack`、`local_intr_save/restore/schedule/wakeup_proc`、`nr_free_pages/kallocated`、`forkret/forkrets/kernel_thread_entry`、`KERNEL_EXECVE/KERNEL_EXECVE2`、`TEST/TESTSTART/TESTSIZE`、`boot_pgdir_pa/boot_pgdir_va`。`set_proc_name` 固定复制 `PROC_NAME_LEN` 字节，传入补零的固定长度缓冲区。模块三必须在创建子进程时调用 `set_links()`，而非仅向全局链表插入。
+
+[GUARANTEE]
+
+```c
+static int init_main(void *arg);
+static struct proc_struct *alloc_proc(void);
+int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags);
+static void copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf);
+int do_wait(int pid, int *code_store);
+static int user_main(void *arg);
+static int kernel_execve(const char *name, unsigned char *binary, size_t size);
+int do_execve(const char *name, size_t len, unsigned char *binary, size_t size);
+static int load_icode(unsigned char *binary, size_t size);
+```
+
+允许添加限定作用域的 `static` 辅助函数，用于完整 User mm 销毁、页表切换、用户缓冲区检查及 ELF 验证；不更改其他模块对外接口。
+
+[SPECIFICATION]
+
+## 1. alloc_proc
+
+**Pre-Condition**：kmalloc 与启动页表已初始化。
+
+**Post-Condition**：成功返回 `PROC_UNINIT`、pid=-1、pgdir=`boot_pgdir_pa` 的 PCB；其余字段为安全初值，链表节点初始化。
+
+**Case 1**：成功分配时将新旧字段全部初始化，包括 `exit_code=0`、`wait_state=0`、`cptr/yptr/optr=NULL`。
+
+**Case 2**：分配失败返回 NULL，不登记、不分配正式 PID。
+
+**Requirements**：保留 Lab4 的初始化约定，允许后续模块三统一完成创建和登记。
+
+## 2. kernel_thread
+
+**Pre-Condition**：fn 是有效内核线程入口，当前进程满足 do_fork 创建条件。
+
+**Post-Condition**：返回新线程 PID 或传播负错误码；新线程首次进入 S 模式的 `kernel_thread_entry`，执行 fn(arg)。
+
+**Case 1**：fn 有效时按上述约定创建线程，传播 PID 或 do_fork 的错误码。
+
+**Case 2**：fn 为 NULL 时返回 `-E_INVAL`，不创建线程。
+
+**Requirements**：清零临时 Trap frame，设置 s0=fn、s1=arg、epc=kernel_thread_entry；SPP、SPIE 置位，SIE 清零；通过 `do_fork(clone_flags | CLONE_VM, 0, &tf)` 创建，不能直接执行 fn。
+
+## 3. copy_thread
+
+**Pre-Condition**：子进程具有独立内核栈，传入的 tf 有效；非零 esp 为有效恢复栈地址。
+
+**Post-Condition**：将现场复制到子进程自己的内核栈顶部；子进程 a0=0；context.ra=forkret、context.sp=子进程 tf。
+
+**Case 1**：esp 为 0，恢复后使用内核栈（tf 地址）。
+
+**Case 2**：esp 非零，保留调用者提供的用户栈指针；保留输入的 EPC 和特权级。
+
+**Requirements**：不能让子进程引用父进程或临时局部 Trap frame；首次恢复遵循 `forkret → forkrets → __trapret → sret`。
+
+## 4. load_icode
+
+**Pre-Condition**：current 的旧 mm 已解除，`current->tf` 有效；binary 是稳定可读的内核缓冲区，size 为其实际长度。
+
+**Post-Condition**：成功构造新的用户 mm、页表、VMA、ELF 内容、BSS 和用户栈，安装新页表并构造可返回 U 模式的 Trap frame；失败释放本次取得的全部资源，不发布半完成 mm。
+
+**Case 1**：解析合法 ELF。检查文件头、程序头表长度和偏移、可加载段的文件/内存长度、地址范围、算术溢出、入口位于可执行段。建立对应 VMA 和实际页面，按页复制 p_filesz 字节，所有页先清零，确保 BSS 和页内未覆盖部分为零。设置与 ELF 标志对应的用户读写执行权限；本课程静态 ELF 的向页对齐区间须不重叠，非法或不支持的布局以负错误码拒绝。栈建立合法 VM_STACK 区间，保留底部保护页并预分配其余页面。
+
+**Case 2**：非法 ELF、越界或者冲突，返回 `-E_INVAL_ELF`；任何已建地址空间完整回滚。
+
+**Case 3**：分配 mm、根页表、VMA、用户页或页表页失败，返回对应错误码，按资源所有权回收，不泄漏。
+
+**Requirements**：通过内核直映地址复制数据，不依赖尚未激活的用户映射。`mm->pgdir` 是内核虚拟地址，`proc->pgdir` 是物理地址；使用 RV64 Sv39 satp 编码且刷新 TLB。新 tf 清零，epc=ELF e_entry，sp=USTACKTOP，SPP/SIE 清零、SPIE 置位，保留内核访问用户内存所需的状态约定。只有全部成功才增加 mm 引用计数并发布 current 的 mm/pgdir/现场。
+
+## 5. do_execve
+
+**Pre-Condition**：current、tf 有效；name/binary 和长度来自当前地址空间或可信内核缓冲区。
+
+**Post-Condition**：成功保留当前 PID、PCB、内核栈和父子关系，但替换用户映像及名称；失败按阶段返回负错误码或进入安全退出流程。
+
+**Case 1**：验证名称和二进制的地址范围。名字截断到 PROC_NAME_LEN 并补零；若输入来自旧用户 mm，应在释放旧地址空间之前复制二进制到独立内核缓冲区（逐页检查有效 PTE 和实际读权限），按精确页数分配、释放暂存资源。随后切换安全页表、减少旧 mm 引用，最后一个引用消失时彻底销毁旧 mm，再调用 load_icode。
+
+**Case 2**：参数或暂存分配失败，返回错误并保留旧映像。
+
+**Case 3**：旧映像已解除后装载失败，清理新建资源和暂存资源，调用 do_exit(error)，不返回已被销毁的用户程序。
+
+**Requirements**：不将 ELF 文件偏移当成运行虚拟地址，不读已释放的用户内存，不使用 x86 CR3 或 Sv32 的 lsatp。
+
+## 6. kernel_execve
+
+**Pre-Condition**：当前进程为 S 模式内核线程，拥有独立 kstack 且 mm=NULL；name/binary 指向已嵌入内核的稳定数据。
+
+**Post-Condition**：成功时经 Trap 返回直接开始 U 模式用户入口，不返回旧的内核线程调用链；失败不跳转无效入口，由 exec 或内核线程返回路径完成退出处理。
+
+**Case 1**：在内核栈顶部准备有效 tf，在关闭 SIE 的情况下调用 do_execve，成功后交给已有 forkrets 进入 __trapret/sret。
+
+**Case 2**：参数准备失败并返回时，恢复原中断状态并传播错误；不可恢复的加载失败由 do_execve 的退出路径处理。
+
+**Requirements**：不能只调用 do_execve 就宣称已切换 U 模式，不在内核主动执行用于 SBI 的 S-mode ecall 代替用户态系统调用。返回前保护 sscratch 和内核栈约定，成功路径不重新开启 SIE，交由 sret 恢复。
+
+## 7. user_main
+
+**Pre-Condition**：当前为 init_main 创建的内核线程，编译时用户程序已经链接进内核镜像。
+
+**Post-Condition**：选择正确的嵌入式 ELF 并调用 kernel_execve；成功不返回旧执行流，若 kernel_execve 返回错误，将其返回给 kernel_thread_entry 的退出路径。
+
+**Case 1**：定义 TEST 时，通过 KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE) 启动对应评分程序。
+
+**Case 2**：未定义 TEST 时，通过 KERNEL_EXECVE(exit) 启动课程示例 exit。
+
+**Requirements**：复用真实的镜像链接符号，不从宿主机或尚未实现的文件系统读取 ELF，不把评分程序写死。
+
+## 8. do_wait
+
+**Pre-Condition**：当前线程及进程管理结构有效，模块三子进程登记遵循 set_links；非 NULL 的 code_store 是调用者可写地址。
+
+**Post-Condition**：成功回收一个匹配的僵尸子进程并返回 0，可选写入退出码；无匹配子进程返回 `-E_BAD_PROC`；非法退出码地址返回 `-E_INVAL` 且不回收子进程。
+
+**Case 1**：pid>0 只查询属于当前线程的指定子进程；pid=0 遍历整条子进程链，优先选择已退出的子进程。
+
+**Case 2**：存在匹配子进程但尚未退出，设当前为 PROC_SLEEPING、wait_state=WT_CHILD，调度后循环重查；若已设置 PF_EXITING，则进入 do_exit(-E_KILLED)。
+
+**Case 3**：存在匹配的僵尸子进程，先写退出码，再在保护临界区内通过 unhash_proc/remove_links 解除登记，随后释放其内核栈与 PCB。不得回收非子进程或正在运行的子进程。
+
+**Case 4**：pid<0、没有匹配子进程返回 -E_BAD_PROC；非空非法 code_store 返回 -E_INVAL，不破坏父子关系。
+
+**Requirements**：检查 VMA 和实际用户 PTE 写权限，跨页检查，防止写入无映射的栈区；每次睡眠醒来重新验证。检查/睡眠、唤醒及解除登记需要保持单 hart 上的原子性；保存、恢复原中断状态。本模块针对普通提前分配、非 COW 的地址空间；后续 COW Challenge 需与其负责人对齐写入共享只读页的处理接口，不能直接绕过页表权限。
+
+## 9. init_main
+
+**Pre-Condition**：initproc 是 PID1 内核线程，进程管理和 kmalloc 已初始化。
+
+**Post-Condition**：创建第一个 user_main 线程，回收全部用户进程及被托管的孤儿进程，验证进程树、登记与内存资源；继续保留 initproc。
+
+**Requirements**：检查创建返回值和父子关系；循环 do_wait(0,NULL) 直至无子进程；只在实际资源检查通过后输出 `init check memory pass.`。完成后进入既有内核监控路径供评分的 readline 断点停止；不令 init 退出。若动态分配器保留页导致严格空闲页检查失败，应如实定位，不通过省略检查获得评分。
+
+## 10. 验证
+
+编译模块对象与整机，整合后在课程 QEMU 4.1.1 中依次运行 hello、testbss、exit、badarg、waitkill 等，并使用原评分脚本。记录失败资源路径、BSS、首次 U-mode 返回和退出码；不得改动评分或用参考依赖副本的结果声称主分支已通过。
+````
+
+---
+
+## 功能模块四：其余系统调用功能
+
+**负责人：** 2414034-丁欣怡
+
+````markdown
+[PROMPT]
+
+**任务**：修改 `kern/process/proc.c`，实现 Lab5 模块四的进程退出、主动让出及指定进程终止功能，与模块二 do_wait 构成两阶段回收闭环。
+
+**操作要求**：必须修改实际文件，仅实现 do_exit、do_yield、do_kill 及二、四共用的私有辅助函数。不代改模块三的创建/复制、模块一的系统调用分发、时钟/异常处理，亦不修改评分脚本。
+
+**输出要求**：遵循工程现有状态机、引用计数与进程树约定，明确失败语义、临界区和退出后不可继续执行。
+
+[RELY]
+
+`current/idleproc/initproc`，`proc_struct` 的 `mm/pgdir/state/exit_code/parent/cptr/optr/yptr/wait_state/flags/need_resched`，`PROC_RUNNABLE/PROC_SLEEPING/PROC_ZOMBIE`，`PF_EXITING/WT_CHILD/WT_INTERRUPTED`，`E_INVAL/E_KILLED`。可用接口包括 `find_proc`、`mm_count_dec`、`unmap_range/page_remove/put_pgdir/mm_destroy`、`local_intr_save/restore`、`wakeup_proc`、`schedule`；`boot_pgdir_pa` 保证释放当前用户页表前可切换到安全内核地址空间。`trap()` 在返回用户态前检查 PF_EXITING 和 need_resched；`wakeup_proc` 将等待状态清零。
+
+[GUARANTEE]
+
+```c
+int do_exit(int error_code);
+int do_yield(void);
+int do_kill(int pid);
+```
+
+可添加模块私有的 mm 销毁/解绑辅助函数，与模块二 exec 和 load 失败回滚复用，不改公开接口。
+
+[SPECIFICATION]
+
+## 1. do_exit
+
+**Pre-Condition**：current 有效；idleproc 和 initproc 不允许正常退出。
+
+**Post-Condition**：当前进程状态为 PROC_ZOMBIE，退出码已保存，用户地址空间引用已释放，等待的父进程得到通知，子进程全部归 initproc；最后调度且退出者不会再返回执行。
+
+**Case 1**：存在 mm 时先切换到内核页表并刷新 TLB，解除当前 mm 引用，引用归零时释放用户页面、其独有的 Sv39 各级页表和 VMA/mm 元数据；共享 mm 仍有引用时保留资源。
+
+**Case 2**：内核线程无 mm，无需重复清理用户地址空间。无论何种线程，都在保护的临界区标记僵尸、保存退出码、清除自己的 wait_state，并唤醒睡眠且等待子进程的父线程。
+
+**Case 3**：退出线程存在子进程，完整维护 cptr/optr/yptr 链和 parent，将所有子进程（含已有僵尸）转交 initproc；若 init 正等待且接收了僵尸则唤醒。全局链表、哈希表和计数在此阶段不移除、不变更，执行者的内核栈和 PCB 由父进程 do_wait 释放。
+
+**Case 4**：idle 或 init 请求退出，拒绝进入僵尸态并通过框架 panic 诊断非法退出。
+
+**Requirements**：不要释放正在使用的内核栈，不能将正在使用的 SATP 页表释放。现有 `exit_range` 只扫描传入的部分范围，存在父级表过早释放或遗留页表风险；针对整个 mm 销毁，从所有用户 VMA 解除叶子映射后，完整检查其独有的低地址范围页表层级并逐级释放，保持共享的内核根表项，局部失败映射也可回滚。引用计数必须为零才能销毁，不能在其他使用者仍引用 mm 时释放。最终 schedule 后若意外返回应当 panic。
+
+## 2. do_yield
+
+**Pre-Condition**：current 有效。
+
+**Post-Condition**：current->need_resched 为 1，返回 0，不改进程状态、退出码和地址空间。
+
+**Requirements**：实际切换由既有 trap 返回路径完成，不在 yield 中销毁或阻塞当前进程。
+
+## 3. do_kill
+
+**Pre-Condition**：进程管理结构已初始化，pid 是调用者指定的目标编号。
+
+**Post-Condition**：合法目标设置 PF_EXITING，若其处于可中断睡眠则唤醒，返回 0；错误时不改变其他进程状态。
+
+**Case 1**：目标存在、未退出且未设置 PF_EXITING，设置退出标志；若状态为 PROC_SLEEPING 且 wait_state 包含 WT_INTERRUPTED，则调用 wakeup_proc。
+
+**Case 2**：无效/不存在、idle、init 或已经成为僵尸的 PID 返回 `-E_INVAL`；同一活进程重复收到终止请求返回 `-E_KILLED`。
+
+**Requirements**：查找、状态判断和标志更新处于保护临界区，恢复原中断状态。不在调用者执行现场中销毁目标资源；目标在返回用户态或被中断的 wait 路径执行 do_exit(-E_KILLED)。时钟中断能否使忙循环获得重调度由模块一/调度整合保证。
+
+## 4. 验证
+
+目标为通过 test_lab5_process_control 中 yield、非法 kill、非法 wait 检查；与模块二和三整合后运行 exit、yield、spin、waitkill、forktest。验证退出码、重复回收、孤儿进程、共享 mm 引用与实际回收，不虚报运行结果。
+````
