@@ -222,10 +222,9 @@ dup_mmap(struct mm_struct *to, struct mm_struct *from)
         // duplicated areas match the source order and permissions.
         insert_vma_struct(to, new_vma);
 
-        // Plain fork semantics: every mapped source page is copied into a
-        // freshly allocated destination page (share = 0, no COW). The vma is
-        // already linked into 'to', so pages mapped before a failure here are
-        // reclaimed with it by the caller's exit_mmap().
+        // Share mapped pages with COW (share = 1). The vma is already linked
+        // into 'to', so any mappings installed before a failure here are
+        // reclaimed cleanly by the caller's exit_mmap().
         int ret = copy_range(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end, 1);
         if (ret != 0)
         {
@@ -416,19 +415,33 @@ int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
     vma = find_vma(mm, addr);
     if (vma == NULL || !(vma->vm_flags & VM_WRITE)) goto out;
 
-    // The page must already exist and be marked as COW.
+    // The page must already exist and be a user mapping.
     ptep = get_pte(mm->pgdir, la, 0);
-    if (ptep == NULL || !(*ptep & PTE_V) || !(*ptep & PTE_U) || !(*ptep & PTE_COW) || (*ptep & PTE_W)) goto out;
-    
+    if (ptep == NULL || !(*ptep & PTE_V) || !(*ptep & PTE_U)) goto out;
+    if ((*ptep & PTE_W) && !(*ptep & PTE_COW))
+    {
+        // Another thread sharing this mm (e.g. CLONE_VM) already resolved COW.
+        tlb_invalidate(mm->pgdir, la);
+        ret = 0;
+        goto out;
+    }
+    if (!(*ptep & PTE_COW) || (*ptep & PTE_W)) goto out;
+
     old_pte = *ptep;
     page = pte2page(old_pte);
     // Check how many mappings refer to this physical page.
     ref = page_ref(page);
     if (ref <= 0) goto out;
+#ifdef COW_DEBUG
+    cprintf("[COW] fault: va=0x%lx, ref=%d, old_pa=0x%lx\n", (unsigned long)la, ref, (unsigned long)page2pa(page));
+#endif
     if (ref == 1)
     {
         // The page is already exclusively owned.
         // Restore write permission without copying.
+#ifdef COW_DEBUG
+        cprintf("[COW] exclusive page, restore write permission\n");
+#endif
         *ptep = (old_pte | PTE_W) & ~PTE_COW;
         tlb_invalidate(mm->pgdir, la);
         ret = 0;
@@ -454,6 +467,9 @@ int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
         free_page(npage);
         goto out;
     }
+#ifdef COW_DEBUG
+    cprintf("[COW] copied: old_pa=0x%lx, new_pa=0x%lx\n", (unsigned long)page2pa(page), (unsigned long)page2pa(npage));
+#endif
     ret = 0;
 
 out:

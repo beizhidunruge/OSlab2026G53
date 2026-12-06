@@ -41,6 +41,9 @@ int kern_init(void)
     clock_init();  // init clock interrupt
     intr_enable(); // enable irq interrupt
 
+#ifdef COW_RACE_TEST
+    cow_race_selftest();
+#endif
     cpu_idle(); // run idle process
 }
 

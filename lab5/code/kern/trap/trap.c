@@ -194,6 +194,9 @@ void exception_handler(struct trapframe *tf) {
             {
                 int ret = -E_FAULT;
                 // Try to handle the fault as a COW page fault.
+#ifdef COW_DEBUG
+                cprintf("[COW] Store Page Fault from %s mode, va=0x%lx\n", trap_in_kernel(tf) ? "kernel" : "user", (unsigned long)tf->tval);
+#endif
                 if (current != NULL && current->mm != NULL) 
                     ret = do_pgfault(current->mm, (uint32_t)tf->cause, tf->tval);
                 if (ret == 0)

@@ -834,15 +834,27 @@ do_wait(int pid, int *code_store)
         if (zombie != NULL) {
             assert(zombie->mm == NULL && zombie->cptr == NULL);
             if (code_store != NULL && mm != NULL) {
+                bool need_cow = 0;
                 for (uintptr_t va = ROUNDDOWN(code_addr, PGSIZE); va < code_end; va += PGSIZE) {
                     pte_t *ptep = get_pte(mm->pgdir, va, 0);
-                    if (*ptep & PTE_W) continue;
-                    uintptr_t addr = va < code_addr ? code_addr : va;
-                    int ret = do_pgfault(mm, CAUSE_STORE_PAGE_FAULT, addr);
-                    if (ret != 0) {
-                        local_intr_restore(intr_flag);
-                        return ret == -E_NO_MEM ? ret : -E_INVAL;
+                    if (ptep == NULL || !(*ptep & PTE_W)) {
+                        need_cow = 1;
+                        break;
                     }
+                }
+                if (need_cow) {
+                    // Resolve COW pages with interrupts enabled so lock_mm/alloc_page
+                    // cannot sleep inside the interrupt-disabled section and OOM returns
+                    // cleanly without leaving zombie half-reaped or panicking the kernel.
+                    local_intr_restore(intr_flag);
+                    for (uintptr_t va = ROUNDDOWN(code_addr, PGSIZE); va < code_end; va += PGSIZE) {
+                        uintptr_t fault_addr = va < code_addr ? code_addr : va;
+                        int ret = do_pgfault(mm, CAUSE_STORE_PAGE_FAULT, fault_addr);
+                        if (ret != 0) {
+                            return ret == -E_NO_MEM ? ret : -E_INVAL;
+                        }
+                    }
+                    continue;
                 }
             }
             if (code_store != NULL &&
@@ -1099,5 +1111,300 @@ user_main(void *arg)
 #endif
 }
 
+#define COW_RACE_TEST_ADDR  0x00800000UL
+#define COW_RACE_KEEP_ADDR  (COW_RACE_TEST_ADDR + PGSIZE)
 
+#define FOLL_WRITE          0x01U
+#define FOLL_FORCE          0x02U
+#define FOLL_COW            0x04U
 
+// lab5 challenge1 2412604
+// Prepare an mm with a shared read-only physical page (filled with 0x5a)
+// mapped both at COW_RACE_TEST_ADDR (private COW mapping) and at
+// COW_RACE_KEEP_ADDR (read-only observer representing another process / page cache).
+static void
+dirtycow_prepare(struct mm_struct **mm_out, struct vma_struct **target_vma_out,
+                 struct Page **shared_page_out)
+{
+    struct mm_struct *mm;
+    struct vma_struct *target_vma, *keeper_vma;
+    struct Page *shared_page;
+    pte_t *ptep;
+
+    mm = mm_create();
+    assert(mm != NULL);
+    assert(setup_pgdir(mm) == 0);
+
+    target_vma = vma_create(COW_RACE_TEST_ADDR, COW_RACE_TEST_ADDR + PGSIZE,
+                            VM_READ | VM_WRITE);
+    keeper_vma = vma_create(COW_RACE_KEEP_ADDR, COW_RACE_KEEP_ADDR + PGSIZE,
+                            VM_READ);
+    assert(target_vma != NULL && keeper_vma != NULL);
+
+    insert_vma_struct(mm, target_vma);
+    insert_vma_struct(mm, keeper_vma);
+
+    shared_page = alloc_page();
+    assert(shared_page != NULL);
+    memset(page2kva(shared_page), 0x5a, PGSIZE);
+
+    lock_mm(mm);
+    assert(page_insert(mm->pgdir, shared_page, COW_RACE_TEST_ADDR,
+                       PTE_U | PTE_R | PTE_W) == 0);
+    assert(page_insert(mm->pgdir, shared_page, COW_RACE_KEEP_ADDR,
+                       PTE_U | PTE_R) == 0);
+
+    ptep = get_pte(mm->pgdir, COW_RACE_TEST_ADDR, 0);
+    assert(ptep != NULL && (*ptep & PTE_V));
+    *ptep = (*ptep & ~PTE_W) | PTE_COW;
+    tlb_invalidate(mm->pgdir, COW_RACE_TEST_ADDR);
+    unlock_mm(mm);
+
+    assert(page_ref(shared_page) == 2);
+
+    *mm_out = mm;
+    *target_vma_out = target_vma;
+    *shared_page_out = shared_page;
+}
+
+static void
+dirtycow_cleanup(struct mm_struct *mm)
+{
+    exit_mmap(mm);
+    put_pgdir(mm);
+    mm_destroy(mm);
+}
+
+// Simulate Thread B executing madvise(MADV_DONTNEED) followed by a read fault
+// reloading the original clean read-only shared page back into COW_RACE_TEST_ADDR.
+static void
+dirtycow_madvise_dontneed(struct mm_struct *mm, struct Page *shared_page)
+{
+    lock_mm(mm);
+    page_remove(mm->pgdir, COW_RACE_TEST_ADDR);
+    assert(page_insert(mm->pgdir, shared_page, COW_RACE_TEST_ADDR,
+                       PTE_U | PTE_R | PTE_COW) == 0);
+    unlock_mm(mm);
+    assert(page_ref(shared_page) == 2);
+}
+
+// Simulate pre-patch Linux follow_page_mask(): only enforces PTE_W when FOLL_WRITE is set.
+static struct Page *
+dirtycow_follow_page_buggy(struct mm_struct *mm, uintptr_t addr, uint32_t foll_flags)
+{
+    pte_t *ptep = get_pte(mm->pgdir, ROUNDDOWN(addr, PGSIZE), 0);
+    if (ptep == NULL || !(*ptep & PTE_V) || !(*ptep & PTE_U)) {
+        return NULL;
+    }
+    if ((foll_flags & FOLL_WRITE) && !(*ptep & PTE_W)) {
+        return NULL;
+    }
+    return pte2page(*ptep);
+}
+
+// Simulate post-patch Linux can_follow_write_pte(): even after a COW fault sets
+// FOLL_COW, the current PTE must still prove it is a private writable COW-broken page.
+static bool
+dirtycow_can_follow_write_pte(pte_t pte, uint32_t foll_flags)
+{
+    // A writable mapping may be written directly only if COW has already been broken.
+    if ((pte & PTE_W) && !(pte & PTE_COW)) {
+        return 1;
+    }
+    // Even if FOLL_FORCE | FOLL_COW was set after an earlier faultin_page(),
+    // a read-only or COW-marked PTE (e.g. restored by racing MADV_DONTNEED)
+    // must NOT be accepted for writing.
+    (void)foll_flags;
+    return 0;
+}
+
+static struct Page *
+dirtycow_follow_page_fixed(struct mm_struct *mm, uintptr_t addr, uint32_t foll_flags)
+{
+    pte_t *ptep = get_pte(mm->pgdir, ROUNDDOWN(addr, PGSIZE), 0);
+    if (ptep == NULL || !(*ptep & PTE_V) || !(*ptep & PTE_U)) {
+        return NULL;
+    }
+    if ((foll_flags & (FOLL_WRITE | FOLL_COW)) &&
+        !dirtycow_can_follow_write_pte(*ptep, foll_flags)) {
+        return NULL;
+    }
+    return pte2page(*ptep);
+}
+
+// Test 1: Reproduce CVE-2016-5195 (Dirty COW).
+// Clearing FOLL_WRITE after faultin_page() allows a racing MADV_DONTNEED to
+// swap the mapping back to the shared read-only page, which Thread A then overwrites.
+static void
+dirtycow_reproduce_bug(void)
+{
+    struct mm_struct *mm;
+    struct vma_struct *vma;
+    struct Page *shared_page, *page;
+    uint32_t foll_flags = FOLL_WRITE | FOLL_FORCE;
+
+    dirtycow_prepare(&mm, &vma, &shared_page);
+    assert(((uint8_t *)page2kva(shared_page))[0] == 0x5a);
+
+    // Attempt 1: lookup with FOLL_WRITE fails on read-only COW PTE.
+    lock_mm(mm);
+    page = dirtycow_follow_page_buggy(mm, COW_RACE_TEST_ADDR, foll_flags);
+    unlock_mm(mm);
+    assert(page == NULL);
+
+    // Break COW via do_pgfault -> installs private writable page.
+    assert(do_pgfault(mm, CAUSE_STORE_PAGE_FAULT, COW_RACE_TEST_ADDR) == 0);
+    assert(page_ref(shared_page) == 1);
+
+    // BUG (pre-patch Linux): drop FOLL_WRITE assuming the retry will see the private copy.
+    foll_flags &= ~FOLL_WRITE;
+
+    // Race window: Thread B executes MADV_DONTNEED, discarding the private copy
+    // and restoring the read-only shared page mapping.
+    dirtycow_madvise_dontneed(mm, shared_page);
+    cprintf("[DirtyCOW] Race: MADV_DONTNEED restored shared_ro_page=%p (ref=%d)\n",
+            shared_page, page_ref(shared_page));
+
+    // Attempt 2: buggy retry without FOLL_WRITE resolves directly to shared_page!
+    lock_mm(mm);
+    page = dirtycow_follow_page_buggy(mm, COW_RACE_TEST_ADDR, foll_flags);
+    assert(page == shared_page);
+    ((uint8_t *)page2kva(page))[0] = 0xde;
+    unlock_mm(mm);
+
+    // The read-only shared page observed by keeper_vma has been corrupted!
+    assert(((uint8_t *)page2kva(shared_page))[0] == 0xde);
+    cprintf("[DirtyCOW] BUG reproduced: shared read-only page corrupted (0x5a -> 0x%02x)\n",
+            ((uint8_t *)page2kva(shared_page))[0]);
+
+    dirtycow_cleanup(mm);
+}
+
+// Test 2: Verify the Dirty COW fix (FOLL_COW + PTE revalidation under lock_mm).
+static void
+dirtycow_verify_fix(void)
+{
+    struct mm_struct *mm;
+    struct vma_struct *vma;
+    struct Page *shared_page, *page;
+    uint32_t foll_flags = FOLL_WRITE | FOLL_FORCE;
+    bool injected_race = 0;
+
+    dirtycow_prepare(&mm, &vma, &shared_page);
+    assert(((uint8_t *)page2kva(shared_page))[0] == 0x5a);
+
+    for (int iter = 0; iter < 4; iter++) {
+        lock_mm(mm);
+        page = dirtycow_follow_page_fixed(mm, COW_RACE_TEST_ADDR, foll_flags);
+        if (page != NULL) {
+            // Write only while holding mm_lock and after verifying the PTE is private writable.
+            assert(page != shared_page);
+            ((uint8_t *)page2kva(page))[0] = 0xde;
+            unlock_mm(mm);
+            break;
+        }
+        unlock_mm(mm);
+
+        assert(do_pgfault(mm, CAUSE_STORE_PAGE_FAULT, COW_RACE_TEST_ADDR) == 0);
+
+        // FIX (Linux FOLL_COW): never drop write requirement without requiring
+        // the retried PTE to prove COW was actually broken and remains writable.
+        foll_flags = (foll_flags & ~FOLL_WRITE) | FOLL_COW;
+
+        if (!injected_race) {
+            injected_race = 1;
+            dirtycow_madvise_dontneed(mm, shared_page);
+            cprintf("[DirtyCOW] Race: MADV_DONTNEED restored shared_ro_page=%p; fixed retry will re-check PTE\n",
+                    shared_page);
+        }
+    }
+
+    assert(page != NULL && page != shared_page);
+    assert(((uint8_t *)page2kva(page))[0] == 0xde);
+    // Shared read-only page seen by keeper_vma remains completely intact.
+    assert(((uint8_t *)page2kva(shared_page))[0] == 0x5a);
+    cprintf("[DirtyCOW] FIXED: write isolated to priv_page=%p (0x%02x), shared_ro_page intact (0x%02x)\n",
+            page, ((uint8_t *)page2kva(page))[0], ((uint8_t *)page2kva(shared_page))[0]);
+
+    dirtycow_cleanup(mm);
+}
+
+// Test 3: Verify stale-PTE rejection when another thread replaces a COW mapping
+// with a non-COW read-only mapping before do_pgfault acquires lock_mm.
+static void
+cow_stale_pte_rejection_test(void)
+{
+    struct mm_struct *mm;
+    struct vma_struct *vma;
+    struct Page *shared_page, *replacement;
+    pte_t *ptep;
+    int ret;
+
+    dirtycow_prepare(&mm, &vma, &shared_page);
+
+    replacement = alloc_page();
+    assert(replacement != NULL);
+    memset(page2kva(replacement), 0xa5, PGSIZE);
+
+    lock_mm(mm);
+    page_remove(mm->pgdir, COW_RACE_TEST_ADDR);
+    assert(page_insert(mm->pgdir, replacement, COW_RACE_TEST_ADDR, PTE_U | PTE_R) == 0);
+    unlock_mm(mm);
+    assert(page_ref(shared_page) == 1);
+
+    // The current PTE is a non-COW read-only mapping (PTE_W=0, PTE_COW=0),
+    // so do_pgfault must reject it even though vma->vm_flags has VM_WRITE.
+    ret = do_pgfault(mm, CAUSE_STORE_PAGE_FAULT, COW_RACE_TEST_ADDR);
+    assert(ret == -E_FAULT);
+
+    ptep = get_pte(mm->pgdir, COW_RACE_TEST_ADDR, 0);
+    assert(ptep != NULL);
+    assert(pte2page(*ptep) == replacement);
+    assert(!(*ptep & PTE_W) && !(*ptep & PTE_COW));
+    assert(((uint8_t *)page2kva(replacement))[0] == 0xa5);
+    cprintf("[DirtyCOW] Stale-PTE test passed: non-COW readonly mapping preserved\n");
+
+    dirtycow_cleanup(mm);
+}
+
+// Test 4: Verify concurrent CLONE_VM sibling fault re-entry.
+// If Thread 1 already resolved the COW fault, Thread 2 entering do_pgfault
+// must observe PTE_W=1, PTE_COW=0 and return 0 (retry store) instead of -E_FAULT.
+static void
+cow_sibling_reentry_test(void)
+{
+    struct mm_struct *mm;
+    struct vma_struct *vma;
+    struct Page *shared_page, *priv_page;
+    pte_t *ptep;
+
+    dirtycow_prepare(&mm, &vma, &shared_page);
+
+    // Thread 1 resolves COW.
+    assert(do_pgfault(mm, CAUSE_STORE_PAGE_FAULT, COW_RACE_TEST_ADDR) == 0);
+    ptep = get_pte(mm->pgdir, COW_RACE_TEST_ADDR, 0);
+    assert(ptep != NULL && (*ptep & PTE_W) && !(*ptep & PTE_COW));
+    priv_page = pte2page(*ptep);
+    assert(priv_page != shared_page);
+
+    // Thread 2 enters do_pgfault slightly later for the same faulting address.
+    assert(do_pgfault(mm, CAUSE_STORE_PAGE_FAULT, COW_RACE_TEST_ADDR) == 0);
+    ptep = get_pte(mm->pgdir, COW_RACE_TEST_ADDR, 0);
+    assert(ptep != NULL && pte2page(*ptep) == priv_page);
+    assert((*ptep & PTE_W) && !(*ptep & PTE_COW));
+    cprintf("[DirtyCOW] Sibling-thread COW re-entry test passed\n");
+
+    dirtycow_cleanup(mm);
+}
+
+void
+cow_race_selftest(void)
+{
+    cprintf("\n========== Dirty COW & Concurrency Self-Test ==========\n");
+    dirtycow_reproduce_bug();
+    dirtycow_verify_fix();
+    cow_stale_pte_rejection_test();
+    cow_sibling_reentry_test();
+    cprintf("Dirty COW & concurrency self-test passed!\n");
+    cprintf("=======================================================\n\n");
+}
