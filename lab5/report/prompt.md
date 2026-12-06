@@ -531,6 +531,97 @@ static int load_icode(unsigned char *binary, size_t size);
 
 ---
 
+## 功能模块三：复制用户进程功能
+
+**负责人：** 2412604-刘泽民
+
+````markdown
+[PROMPT]
+**任务**：基于现有 Lab5 源码，实现复制用户进程功能。修改 `kern/process/proc.c` 中的 `do_fork` 和 `copy_mm`、`kern/mm/vmm.c` 中的 `dup_mmap`、`kern/mm/pmm.c` 中的 `copy_range`，使子进程拥有自己的进程控制块、内核栈、trapframe 和相应的用户地址空间映像，能够继承父进程的程序和数据，并独立运行、调度和退出。
+
+**操作要求**：必须在项目中修改实际文件，在 `lab5 function3 YOUR CODE` 对应位置完成实现或更新，保留已有的正确逻辑和实验注释。除保证本模块正确性所需的必要修改外，不修改其他功能模块，不实现 COW 机制。
+
+**输出要求**：直接进行文件操作，使用下面 [RELY]、[GUARANTEE]、[SPECIFICATION] 部分的信息，以工程中的真实代码为准。保持代码风格一致，逻辑清晰，充分复用已有接口，避免冗余判断、重复代码和不必要的封装，注释主要说明关键的系统约束。
+
+[RELY]
+**相关宏定义**
+`CLONE_VM`、`MAX_PROCESS`、`MAX_PID`、`KSTACKSIZE`、`PGSIZE`、`USER_ACCESS`、`PTE_V`、`PTE_USER`、`PROC_RUNNABLE`、`E_NO_MEM`、`E_NO_FREE_PROC`。
+
+**相关数据结构**
+- `proc_struct`：`pid`、`state`、`parent`、`cptr`、`yptr`、`optr`、`kstack`、`mm`、`pgdir`、`context`、`tf`、`list_link`、`hash_link`。
+- `mm_struct`：`mmap_list`、`mmap_cache`、`pgdir`、`map_count`、`mm_count`、`mm_lock`。
+- `vma_struct`：`vm_mm`、`vm_start`、`vm_end`、`vm_flags`、`list_link`。
+- `trapframe`、`context`、`Page`、`pde_t`、`pte_t`。
+
+**相关全局变量**
+`current`、`proc_list`、`hash_list`、`nr_process`、`boot_pgdir_va`、`boot_pgdir_pa`。
+
+**可用函数**
+- 进程管理：`alloc_proc`、`setup_kstack`、`put_kstack`、`copy_thread`、`get_pid`、`set_links`、`hash_proc`、`wakeup_proc`。
+- 虚拟内存管理：`mm_create`、`mm_destroy`、`setup_pgdir`、`put_pgdir`、`exit_mmap`、`mm_count_inc/dec`、`lock_mm/unlock_mm`、`vma_create`、`insert_vma_struct`、`find_vma`。
+- 物理内存管理：`get_pte`、`page_insert`、`page2kva`、`pte2page`、`alloc_page`、`free_page`、`unmap_range`、`exit_range`、`tlb_invalidate`。
+- 其他接口：`local_intr_save/local_intr_restore`、`PADDR`、`memcpy`、`kfree` 及已有链表操作接口。
+
+**关键资源关系**
+- `mm->pgdir` 为页表根节点的内核虚拟地址，`proc->pgdir` 为对应的物理地址。
+- `mm_count` 表示共享该 mm 的进程数量，`Page.ref` 表示物理页面的引用计数。
+- `set_links` 同时维护进程链表、父子及兄弟进程关系和进程数量。
+- `page_insert` 负责建立页表映射并维护页面引用计数和 TLB 状态。
+
+[GUARANTEE]
+必须实现或修改的主要接口：
+```c
+// kern/process/proc.c
+int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf);
+static int copy_mm(uint32_t clone_flags, struct proc_struct *proc);
+
+// kern/mm/vmm.c
+int dup_mmap(struct mm_struct *to, struct mm_struct *from);
+
+// kern/mm/pmm.c
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share);
+```
+允许添加必要的内部辅助函数（建议设为 static），不改变已有接口的签名及语义。
+
+[SPECIFICATION]
+## do_fork
+**Pre-Condition**：`current` 指向当前进程，`tf` 指向有效的 trapframe，`stack` 为子进程恢复执行时使用的栈指针，内核线程创建时允许为 0。
+**Post-Condition**：成功时返回子进程 PID，子进程具有完整的执行环境并进入可运行状态；失败时返回相应的负错误码，不遗留进程资源或不完整的进程关系。
+**Case 1：创建成功**：子进程拥有独立的进程控制块、内核栈、trapframe 和调度上下文，地址空间符合 `clone_flags` 指定的语义。正确建立 PID、父子及兄弟进程关系、进程链表和哈希表，使父进程得到子进程 PID，子进程从 0 返回，并能够被调度器立即看到。
+**Case 2：创建失败**：进程数量达到上限时返回 `-E_NO_FREE_PROC`；资源分配或地址空间复制失败时返回相应的负错误码，释放本次创建取得的全部资源，包括已经取得的 mm 引用。
+**Requirements**：进程数量检查、PID 分配、进程关系及状态修改应统一在关中断临界区内完成，不在临界区外做重复的进程数量预检查。进程数量不得重复增加，执行环境准备完整后才能唤醒子进程，退出临界区时恢复原有的中断状态。
+
+## copy_mm
+**Pre-Condition**：`proc` 指向尚未取得用户地址空间的子进程，父进程的地址空间处于一致状态。
+**Post-Condition**：成功时返回 0，子进程的 mm、页表及引用计数符合地址空间处理方式；失败时返回相应的负错误码，不破坏父进程的地址空间，不遗留本次取得的资源。
+**Case 1：内核线程**：父进程没有用户地址空间时，子进程的 mm 为 NULL，使用启动页表，不复制用户页面。
+**Case 2：共享地址空间**：父进程具有用户地址空间且设置 `CLONE_VM` 时，子进程与父进程共享同一个 mm 和页表，并增加 mm 的引用计数。
+**Case 3：复制地址空间**：父进程具有用户地址空间且未设置 `CLONE_VM` 时，子进程拥有独立的 mm、页表和用户地址空间映像，正确设置 mm 引用计数及页表根节点的物理地址。
+**Requirements**：复制父进程的地址空间时应进行适当的锁保护，并保留 `setup_pgdir` 与 `dup_mmap` 返回的底层错误码。复制失败时完整回收已建立的虚拟内存区域、用户页映射、页表页和 mm，不释放共享的内核映射。mm 的最终回收应在引用计数为 0 时进行。
+
+## dup_mmap
+**Pre-Condition**：`from` 和 `to` 为相互独立的 mm，均具有有效页表，目标 mm 尚未建立用户虚拟内存区域，源 mm 受到适当的锁保护。
+**Post-Condition**：成功时返回 0，按 vma 粒度复制源 mm 的合法虚拟内存区域，并完整复制各区域对应的实际页面映射；失败时返回相应的负错误码，已建立的资源保持可被上层完整回收的状态。
+**Requirements**：保持 vma 的区间、顺序和权限一致，正确维护归属关系及 `map_count`，不得产生非法或重叠的地址空间。各区域采用普通页面复制语义，原样传递 `copy_range` 返回的底层错误码，不修改源 mm，不遗留脱离目标 vma 管理的页面映射。
+
+## copy_range
+**Pre-Condition**：`from` 和 `to` 为相互独立的有效页表，`[start, end)` 为按页对齐的合法用户地址区间，目标区间尚未建立映射。本模块普通 fork 路径中 `share` 为 false。
+**Post-Condition**：成功时返回 0，目标区间与源区间具有一致的虚拟地址映射、页面内容和访问权限，有效映射对应不同的物理页面；失败时返回相应的负错误码。
+**Case 1：源页面存在有效映射**：完整复制源页面的 `PGSIZE` 字节内容，建立目标虚拟地址到新物理页面的映射，保持原有访问权限。
+**Case 2：源页面不存在有效映射**：保持目标地址未映射，不额外分配源页表或目标数据页。
+**Case 3：资源分配失败**：物理页面分配失败时返回 `-E_NO_MEM`，页表映射失败时释放未成功建立映射的目标物理页并原样返回 `page_insert` 的错误码，保证已建立的映射和页表页能够被上层完整回收。
+**Requirements**：正确区分物理页号与权限位，维护页面引用计数和 TLB 状态，不扩大原页面的访问权限，不破坏父进程的地址空间。保留 `share` 参数，不引入写时复制或可写页面共享机制。
+
+## 模块验证
+- 保留原有的内核线程创建和调度功能。
+- 普通 fork 的父子进程返回值正确，用户地址空间内容一致且相互独立。
+- `CLONE_VM` 路径正确共享地址空间并维护引用计数。
+- 进程树、进程链表、哈希表和进程数量保持一致。
+- 资源分配失败时无资源泄漏，页表回收不误释放其他有效映射及共享的内核映射。
+````
+
+---
+
 ## 功能模块四：其余系统调用功能
 
 **负责人：** 2414034-丁欣怡

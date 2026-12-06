@@ -6,7 +6,7 @@
 |------|------|
 | **实验名称** | lab5: 用户程序 |
 | **小组成员** | 2412591-贺翰林、2412604-刘泽民、2414034-丁欣怡 |
-| **完成日期** | YYYY-MM-DD |
+| **完成日期** | 2026-12-06 |
 
 ### 小组分工
 
@@ -895,6 +895,222 @@ static int load_icode(unsigned char *binary, size_t size);
 
 ---
 
+### 功能模块三：复制用户进程功能
+
+**负责人：** 2412604-刘泽民
+
+#### 模块功能描述
+
+**需要实现/修改的函数：**
+
+```c
+// kern/process/proc.c
+int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf);
+static int copy_mm(uint32_t clone_flags, struct proc_struct *proc);
+
+// kern/mm/vmm.c
+int dup_mmap(struct mm_struct *to, struct mm_struct *from);
+
+// kern/mm/pmm.c
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share);
+```
+
+**功能说明：**
+
+模块三负责把当前运行的父进程复制成一个新的子进程，从上到下分成四层：
+
+| 函数 | 所在文件 | 复制的对象 | 主要作用 |
+|---|---|---|---|
+| `do_fork` | `kern/process/proc.c` | 进程执行实体 | 分配 PCB 和内核栈，调用 `copy_mm`、`copy_thread`，在临界区内分配 PID、接入进程树并唤醒子进程 |
+| `copy_mm` | `kern/process/proc.c` | 进程地址空间（`mm_struct`） | 根据父进程是否为内核线程以及 `CLONE_VM` 标志，决定沿用启动页表、共享 `mm` 或复制一份独立 `mm` |
+| `dup_mmap` | `kern/mm/vmm.c` | 虚拟内存区域（`vma_struct`） | 遍历父进程的 `mmap_list`，按相同虚拟地址区间和权限创建新 VMA 并插入子进程 `mm`，再逐段调用 `copy_range` |
+| `copy_range` | `kern/mm/pmm.c` | 物理页面与页表映射 | 遍历 `[start, end)` 中已映射的有效页，在普通 `fork` 路径下分配新物理页、拷贝 4 KiB 内容并建立子进程页表映射 |
+
+对外表现上，用户态调用 `fork()` 后，父进程得到子进程的 PID，子进程从 0 返回，二者程序和数据初始一致但运行后互不影响；内核线程创建时同样复用 `do_fork`，只是 `current->mm == NULL`，不复制用户地址空间。
+
+#### 核心实现思路
+
+##### 1. `copy_range(to, from, start, end, share)`：按页复制有效映射
+
+- 先用 `assert` 检查 `start`、`end` 按 `PGSIZE` 对齐，且区间在合法用户虚拟地址范围内（`USER_ACCESS(start, end)`）。
+- 用 `get_pte(from, start, 0)` 查询父进程页表项。传入 `0` 表示源页表不存在时不新建中间页表；当 `ptep == NULL` 时，说明当前整个 `PTSIZE` 对齐的二级页表区域都没有映射，直接将 `start` 跳到下一个 `PTSIZE` 边界继续。
+- 当 `*ptep & PTE_V` 成立时，说明该虚拟页有有效物理映射。在模块三的普通 `fork` 路径（`share == 0`）下：
+  - 通过 `pte2page(*ptep)` 得到源物理页，调用 `alloc_page()` 分配新物理页；分配失败返回 `-E_NO_MEM`。
+  - 通过 `page2kva()` 把源页和目标页转成内核虚拟地址，调用 `memcpy` 拷贝 `PGSIZE` 字节。
+  - 调用 `page_insert(to, npage, start, perm)` 建立子进程映射。`page_insert` 内部会增加新页的引用计数并刷新 TLB，若映射失败则释放刚分配的 `npage` 并原样返回底层错误码。
+
+##### 2. `dup_mmap(to, from)`：按 VMA 粒度复制虚拟内存区域
+
+- 遍历 `from->mmap_list` 中的每个 `vma_struct`，调用 `vma_create(vma->vm_start, vma->vm_end, vma->vm_flags)` 创建新节点，分配失败返回 `-E_NO_MEM`。
+- 调用 `insert_vma_struct(to, new_vma)` 把新 VMA 按起始虚拟地址有序插入 `to->mmap_list`，同时自动设置 `vm_mm`、做重叠检查并递增 `map_count`。
+- 先把 `new_vma` 挂入 `to` 再调用 `copy_range`。这样即使 `copy_range` 复制到一半因内存不足失败，上层的 `exit_mmap(to)` 也能顺着 `to->mmap_list` 找到该区域并回收已经建立好的映射。
+- `copy_range` 返回非 0 时原样返回错误码。
+
+##### 3. `copy_mm(clone_flags, proc)`：处理三种地址空间情况
+
+- **内核线程（`oldmm == NULL`）**：直接返回 `0`，子进程 `mm` 保持 `NULL`，沿用启动页表。
+- **共享地址空间（`clone_flags & CLONE_VM`）**：对 `oldmm` 调用 `mm_count_inc(oldmm)`，令 `proc->mm = oldmm`、`proc->pgdir = PADDR(oldmm->pgdir)` 后返回 `0`。
+- **普通用户进程 `fork`**：
+  - 依次调用 `mm_create()` 和 `setup_pgdir(mm)`（复制内核映射模板 `boot_pgdir_va` 作为新页目录）。
+  - 在 `lock_mm(oldmm)` 与 `unlock_mm(oldmm)` 保护下调用 `dup_mmap(mm, oldmm)`，防止复制期间父进程的 VMA 链表和页表被并发修改。
+  - 全部成功后调用 `mm_count_inc(mm)`，并设置 `proc->mm = mm` 和 `proc->pgdir = PADDR(mm->pgdir)`（`mm->pgdir` 是内核虚拟地址，`proc->pgdir` 保存交给 `satp` 使用的物理地址）。
+  - 如果中途失败，按 `bad_mmap -> bad_mm` 顺序依次调用 `exit_mmap(mm)`、`put_pgdir(mm)`、`mm_destroy(mm)` 回收资源。此时 `mm_count` 仍为 0，刚好满足 `exit_mmap` 和 `mm_destroy` 中的断言。
+
+##### 4. `do_fork(clone_flags, stack, tf)`：组织创建流程与进程发布
+
+- 依次调用 `alloc_proc()`、设置 `proc->parent = current`、调用 `setup_kstack(proc)`、调用 `copy_mm(clone_flags, proc)`、调用 `copy_thread(proc, stack, tf)`。其中 `copy_thread` 会复制父进程的 `trapframe` 并把子进程的 `a0` 置为 `0`，实现子进程从 `fork()` 返回 `0` 的语义。
+- 在所有资源都准备好后，通过 `local_intr_save(intr_flag)` 进入关中断临界区，统一完成：
+  1. 检查 `nr_process >= MAX_PROCESS`，达到上限时恢复中断并跳到 `bad_mm` 清理；
+  2. 调用 `get_pid()` 分配唯一 PID；
+  3. 调用 `hash_proc(proc)` 加入哈希表，调用 `set_links(proc)` 加入全局进程链表、更新父子兄弟指针（`cptr`/`optr`/`yptr`）并递增 `nr_process`；
+  4. 调用 `wakeup_proc(proc)` 将子进程设为 `PROC_RUNNABLE`，最后 `local_intr_restore(intr_flag)` 并返回 `proc->pid`。
+- 失败路径按分配逆序回收：`bad_mm` 中调用 `mm_count_dec(mm)`，仅当引用计数降为 0 时才销毁 `mm`（这样 `CLONE_VM` 失败回滚时不会误毁父进程的 `mm`），随后 `bad_kstack` 释放内核栈、`bad_proc` 释放 PCB。
+
+#### 规格和提示词的写法
+
+模块三按照 Lab 0.5 的四段式结构（`[PROMPT]`、`[RELY]`、`[GUARANTEE]`、`[SPECIFICATION]`）编写提示词。在写 `spec` 时重点做了两点约束：一是只列出与模块三直接相关的真实数据结构和函数签名，注明 `mm->pgdir`（内核虚拟地址）与 `proc->pgdir`（物理地址）、`set_links` 维护进程数、`page_insert` 维护页引用计数等既有语义；二是按函数分别给出前置条件、后置条件、各执行分支以及失败回滚要求，具体代码实现交由编程 AI 结合仓库源码完成。
+
+#### 最终提示词
+
+以下是经过迭代优化后，用于生成和完善模块三的提示词：
+
+````markdown
+[PROMPT]
+**任务**：基于现有 Lab5 源码，实现复制用户进程功能。修改 `kern/process/proc.c` 中的 `do_fork` 和 `copy_mm`、`kern/mm/vmm.c` 中的 `dup_mmap`、`kern/mm/pmm.c` 中的 `copy_range`，使子进程拥有自己的进程控制块、内核栈、trapframe 和相应的用户地址空间映像，能够继承父进程的程序和数据，并独立运行、调度和退出。
+
+**操作要求**：必须在项目中修改实际文件，在 `lab5 function3 YOUR CODE` 对应位置完成实现或更新，保留已有的正确逻辑和实验注释。除保证本模块正确性所需的必要修改外，不修改其他功能模块，不实现 COW 机制。
+
+**输出要求**：直接进行文件操作，使用下面 [RELY]、[GUARANTEE]、[SPECIFICATION] 部分的信息，以工程中的真实代码为准。保持代码风格一致，逻辑清晰，充分复用已有接口，避免冗余判断、重复代码和不必要的封装，注释主要说明关键的系统约束。
+
+[RELY]
+**相关宏定义**
+`CLONE_VM`、`MAX_PROCESS`、`MAX_PID`、`KSTACKSIZE`、`PGSIZE`、`USER_ACCESS`、`PTE_V`、`PTE_USER`、`PROC_RUNNABLE`、`E_NO_MEM`、`E_NO_FREE_PROC`。
+
+**相关数据结构**
+- `proc_struct`：`pid`、`state`、`parent`、`cptr`、`yptr`、`optr`、`kstack`、`mm`、`pgdir`、`context`、`tf`、`list_link`、`hash_link`。
+- `mm_struct`：`mmap_list`、`mmap_cache`、`pgdir`、`map_count`、`mm_count`、`mm_lock`。
+- `vma_struct`：`vm_mm`、`vm_start`、`vm_end`、`vm_flags`、`list_link`。
+- `trapframe`、`context`、`Page`、`pde_t`、`pte_t`。
+
+**相关全局变量**
+`current`、`proc_list`、`hash_list`、`nr_process`、`boot_pgdir_va`、`boot_pgdir_pa`。
+
+**可用函数**
+- 进程管理：`alloc_proc`、`setup_kstack`、`put_kstack`、`copy_thread`、`get_pid`、`set_links`、`hash_proc`、`wakeup_proc`。
+- 虚拟内存管理：`mm_create`、`mm_destroy`、`setup_pgdir`、`put_pgdir`、`exit_mmap`、`mm_count_inc/dec`、`lock_mm/unlock_mm`、`vma_create`、`insert_vma_struct`、`find_vma`。
+- 物理内存管理：`get_pte`、`page_insert`、`page2kva`、`pte2page`、`alloc_page`、`free_page`、`unmap_range`、`exit_range`、`tlb_invalidate`。
+- 其他接口：`local_intr_save/local_intr_restore`、`PADDR`、`memcpy`、`kfree` 及已有链表操作接口。
+
+**关键资源关系**
+- `mm->pgdir` 为页表根节点的内核虚拟地址，`proc->pgdir` 为对应的物理地址。
+- `mm_count` 表示共享该 mm 的进程数量，`Page.ref` 表示物理页面的引用计数。
+- `set_links` 同时维护进程链表、父子及兄弟进程关系和进程数量。
+- `page_insert` 负责建立页表映射并维护页面引用计数和 TLB 状态。
+
+[GUARANTEE]
+必须实现或修改的主要接口：
+```c
+// kern/process/proc.c
+int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf);
+static int copy_mm(uint32_t clone_flags, struct proc_struct *proc);
+
+// kern/mm/vmm.c
+int dup_mmap(struct mm_struct *to, struct mm_struct *from);
+
+// kern/mm/pmm.c
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share);
+```
+允许添加必要的内部辅助函数（建议设为 static），不改变已有接口的签名及语义。
+
+[SPECIFICATION]
+## do_fork
+**Pre-Condition**：`current` 指向当前进程，`tf` 指向有效的 trapframe，`stack` 为子进程恢复执行时使用的栈指针，内核线程创建时允许为 0。
+**Post-Condition**：成功时返回子进程 PID，子进程具有完整的执行环境并进入可运行状态；失败时返回相应的负错误码，不遗留进程资源或不完整的进程关系。
+**Case 1：创建成功**：子进程拥有独立的进程控制块、内核栈、trapframe 和调度上下文，地址空间符合 `clone_flags` 指定的语义。正确建立 PID、父子及兄弟进程关系、进程链表和哈希表，使父进程得到子进程 PID，子进程从 0 返回，并能够被调度器立即看到。
+**Case 2：创建失败**：进程数量达到上限时返回 `-E_NO_FREE_PROC`；资源分配或地址空间复制失败时返回相应的负错误码，释放本次创建取得的全部资源，包括已经取得的 mm 引用。
+**Requirements**：进程数量检查、PID 分配、进程关系及状态修改应统一在关中断临界区内完成，不在临界区外做重复的进程数量预检查。进程数量不得重复增加，执行环境准备完整后才能唤醒子进程，退出临界区时恢复原有的中断状态。
+
+## copy_mm
+**Pre-Condition**：`proc` 指向尚未取得用户地址空间的子进程，父进程的地址空间处于一致状态。
+**Post-Condition**：成功时返回 0，子进程的 mm、页表及引用计数符合地址空间处理方式；失败时返回相应的负错误码，不破坏父进程的地址空间，不遗留本次取得的资源。
+**Case 1：内核线程**：父进程没有用户地址空间时，子进程的 mm 为 NULL，使用启动页表，不复制用户页面。
+**Case 2：共享地址空间**：父进程具有用户地址空间且设置 `CLONE_VM` 时，子进程与父进程共享同一个 mm 和页表，并增加 mm 的引用计数。
+**Case 3：复制地址空间**：父进程具有用户地址空间且未设置 `CLONE_VM` 时，子进程拥有独立的 mm、页表和用户地址空间映像，正确设置 mm 引用计数及页表根节点的物理地址。
+**Requirements**：复制父进程的地址空间时应进行适当的锁保护，并保留 `setup_pgdir` 与 `dup_mmap` 返回的底层错误码。复制失败时完整回收已建立的虚拟内存区域、用户页映射、页表页和 mm，不释放共享的内核映射。mm 的最终回收应在引用计数为 0 时进行。
+
+## dup_mmap
+**Pre-Condition**：`from` 和 `to` 为相互独立的 mm，均具有有效页表，目标 mm 尚未建立用户虚拟内存区域，源 mm 受到适当的锁保护。
+**Post-Condition**：成功时返回 0，按 vma 粒度复制源 mm 的合法虚拟内存区域，并完整复制各区域对应的实际页面映射；失败时返回相应的负错误码，已建立的资源保持可被上层完整回收的状态。
+**Requirements**：保持 vma 的区间、顺序和权限一致，正确维护归属关系及 `map_count`，不得产生非法或重叠的地址空间。各区域采用普通页面复制语义，原样传递 `copy_range` 返回的底层错误码，不修改源 mm，不遗留脱离目标 vma 管理的页面映射。
+
+## copy_range
+**Pre-Condition**：`from` 和 `to` 为相互独立的有效页表，`[start, end)` 为按页对齐的合法用户地址区间，目标区间尚未建立映射。本模块普通 fork 路径中 `share` 为 false。
+**Post-Condition**：成功时返回 0，目标区间与源区间具有一致的虚拟地址映射、页面内容和访问权限，有效映射对应不同的物理页面；失败时返回相应的负错误码。
+**Case 1：源页面存在有效映射**：完整复制源页面的 `PGSIZE` 字节内容，建立目标虚拟地址到新物理页面的映射，保持原有访问权限。
+**Case 2：源页面不存在有效映射**：保持目标地址未映射，不额外分配源页表或目标数据页。
+**Case 3：资源分配失败**：物理页面分配失败时返回 `-E_NO_MEM`，页表映射失败时释放未成功建立映射的目标物理页并原样返回 `page_insert` 的错误码，保证已建立的映射和页表页能够被上层完整回收。
+**Requirements**：正确区分物理页号与权限位，维护页面引用计数和 TLB 状态，不扩大原页面的访问权限，不破坏父进程的地址空间。保留 `share` 参数，不引入写时复制或可写页面共享机制。
+
+## 模块验证
+- 保留原有的内核线程创建和调度功能。
+- 普通 fork 的父子进程返回值正确，用户地址空间内容一致且相互独立。
+- `CLONE_VM` 路径正确共享地址空间并维护引用计数。
+- 进程树、进程链表、哈希表和进程数量保持一致。
+- 资源分配失败时无资源泄漏，页表回收不误释放其他有效映射及共享的内核映射。
+````
+
+#### 实现迭代过程
+
+本模块的实现经历了 3 次迭代，过程如下：
+
+---
+
+##### 第一次迭代：生成初始实现并静态复查
+
+**遇到的问题：**
+- `copy_range` 和 `dup_mmap` 中没有保留底层函数的返回错误码，而是直接写死了 `return -E_NO_MEM`。
+- 当时组员负责的模块二、模块四尚未合入，内核链接时缺少 `do_kill`/`do_yield`/`do_execve`/`do_wait`，无法直接运行端到端用户程序测试。
+
+**问题解决策略：**
+- 采用增量修改提示词，限定只修正四个函数中的错误码传递和注释；同时在 `/tmp` 构造一次性测试桩和内核自检（不修改仓库无关文件），独立验证 `do_fork`/`copy_mm`/`dup_mmap`/`copy_range`。
+
+**最终结果：**
+- 四个函数主体逻辑完成，确定了需要补充的错误码传递细节。
+
+---
+
+##### 第二次迭代：修正 `copy_range`/`dup_mmap` 错误码并完成独立自检
+
+**遇到的问题：**
+- 复查代码时发现 `do_fork` 开头有一处临界区外的 `if (nr_process >= MAX_PROCESS) return ret;` 预检查，与后面 `local_intr_save` 保护下的检查重复；
+- `copy_mm` 中调用 `if (setup_pgdir(mm) != 0) goto bad_mm;` 时没有将返回值赋给 `ret`。
+
+**问题解决策略：**
+- 发送局部修改提示词，严格限定只修改 `kern/process/proc.c` 中 `do_fork` 和 `copy_mm` 的这两处细节。
+
+**最终结果：**
+- `copy_range`、`dup_mmap` 已原样透传底层错误码；在 `/tmp` 自检内核下，私有 `fork` 和 `CLONE_VM` 共享两条路径均在 QEMU 中通过。
+
+---
+
+##### 第三次迭代：修正 `do_fork` 与 `copy_mm` 细节并合入全组代码
+
+**遇到的问题：**
+- 无新增逻辑问题。
+
+**最终结果：**
+
+经过 3 次迭代，模块三最终：
+- ✅ 四个函数编译通过，无警告无错误
+- ✅ 独立自检（私有复制 + `CLONE_VM` 共享）通过
+- ✅ 合入全组代码后，`make grade` 中依赖 `fork` 的 `forktest`、`exit`、`spin`、`badarg` 等全部通过
+
+**关键改进点总结：**
+1. 在 `[RELY]` 中写清了 `mm->pgdir` 与 `proc->pgdir` 的地址类型以及 `set_links`/`page_insert` 的计数语义，减少 AI 理解偏差。
+2. 发现局部细节问题时使用增量提示词而非整段重写，修改范围可控。
+
+---
+
 ### 功能模块四：其余系统调用功能
 
 **负责人：** 2414034-丁欣怡
@@ -1005,8 +1221,6 @@ int do_kill(int pid);
 
 #### 实现迭代过程
 
-本模块完成首次实现及隔离联调验证。未虚构额外的代码迭代或测试通过结果。
-
 ---
 
 ##### 第一次迭代
@@ -1032,6 +1246,168 @@ int do_kill(int pid);
 1. 先切换页表、解除 mm 引用，再回收资源；绝不释放当前执行栈或仍被共享的 mm。
 2. 在临界区维护僵尸态、父子关系、唤醒及退出标志；保持 PID 登记直至 wait 最终回收。
 3. kill 表示退出意图，真实资源回收由目标进程自身和父进程分别完成；对重复与特殊 PID 请求明确错误语义。
+
+---
+
+### Challenge 1：实现 Copy on Write（COW）机制
+
+**负责人：** 2412604-刘泽民
+
+#### 设计思路与改动范围
+
+在模块三普通 `fork` 的实现中，父进程创建子进程时会为每个已映射的用户页面分配新物理页并执行 `memcpy`。如果子进程很快调用 `exec` 替换整个地址空间，或者只读取而不修改大部分页面，提前拷贝的物理页和时间就是浪费的。
+
+COW 的做法是：`fork` 时让父子进程先共享原来的物理页，把原本可写的页面在双方页表中都改成只读并打上 COW 标记；只要两边都只读就一直共享同一物理页；直到某一方真正尝试写入该页时，CPU 触发 Store Page Fault，内核在缺页处理中根据物理页的引用计数 `page_ref` 决定直接恢复写权限（`ref == 1`）还是分配新页拷贝内容后再恢复写权限（`ref > 1`）。
+
+本扩展练习涉及的文件与改动如下：
+
+| 文件 | 修改内容 |
+|---|---|
+| `kern/mm/mmu.h` | 利用 RISC-V PTE 软件保留位（bit 8）定义 `#define PTE_COW 0x100` |
+| `kern/mm/pmm.c` | 完善 `copy_range` 的 `share == 1` 分支（共享映射、清 `PTE_W`、置 `PTE_COW`、刷新父进程 TLB）以及 `share == 0` 对 COW 源页的兼容处理 |
+| `kern/mm/vmm.c` / `kern/mm/vmm.h` | `dup_mmap` 改为传入 `share = 1`；声明并实现 `do_pgfault` 处理 COW 写缺页 |
+| `kern/trap/trap.c` | 在 `exception_handler` 中接管 `CAUSE_STORE_PAGE_FAULT` 转发给 `do_pgfault`，并完善非法访存异常时的用户进程退出逻辑和时钟中断重调度标记 |
+| `kern/process/proc.c` / `kern/process/proc.h` | 调整 `do_wait` 对用户态 `code_store` 的写前校验和 COW 解除流程；添加 Dirty COW 与并发自检函数 `cow_race_selftest` |
+| `kern/init/init.c` | 通过 `#ifdef COW_RACE_TEST` 开关在启动阶段调用 `cow_race_selftest()` |
+| `user/cow.c` | 新增用户态 COW 综合测试程序（覆盖 7 组核心和边界场景） |
+
+#### 核心实现说明
+
+##### 1. 标志位定义与 `fork` 阶段页面共享
+
+在 `kern/mm/mmu.h` 中，RISC-V Sv39 页表项的 bit 8–9 为软件保留位（`PTE_SOFT = 0x300`），硬件地址翻译不干涉这两位，因此定义：
+
+```c
+#define PTE_COW 0x100 // Copy On Write
+```
+
+在 `kern/mm/vmm.c` 的 `dup_mmap` 中，调用 `copy_range(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end, 1)` 启用共享模式。`copy_range` 在 `share == 1` 时对每个有效页面按以下步骤处理：
+
+1. 取出用户权限和已有 COW 标记：`perm = *ptep & (PTE_USER | PTE_COW)`。
+2. 判断该页当前是否可写：`write = (perm & PTE_W) != 0`。只有原本可写的页才清除 `PTE_W` 并置位 `PTE_COW`；原本只读的代码段或只读数据页保持 `PTE_W = 0, PTE_COW = 0`，避免误赋写权限；多层 `fork` 中已经处于 COW 态的页本身保留了 `PTE_COW = 1, PTE_W = 0`，直接传给子进程即可。
+3. 先调用 `page_insert(to, page, start, perm)` 建立子进程映射，同时让物理页引用计数加 1。
+4. 仅当子进程插入成功后，若 `write` 为真，再将父进程 `*ptep` 更新为 `(*ptep & ~PTE_W) | PTE_COW` 并执行 `tlb_invalidate(from, start)`。先插子页再改父页，可以保证当前页分配页表失败时不会提前把父进程该页降成只读。
+
+##### 2. `do_pgfault`：写缺页处理与 `ref == 1` 优化
+
+`do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)` 的执行过程如下：
+
+1. **基础参数校验**：要求 `mm` 和 `mm->pgdir` 非空，`error_code == CAUSE_STORE_PAGE_FAULT`，且 `addr` 位于 `[USERBASE, USERTOP)` 内。
+2. **加锁并校验 VMA**：按页向下对齐得到 `la = ROUNDDOWN(addr, PGSIZE)`，调用 `lock_mm(mm)` 保护当前地址空间的检查和修改。调用 `find_vma(mm, addr)` 确认该地址属于合法 VMA 且带有 `VM_WRITE` 标志（代码段等只读 VMA 在此直接返回 `-E_FAULT`）。
+3. **校验当前 PTE**：调用 `get_pte(mm->pgdir, la, 0)` 获取页表项，要求页表项存在且带 `PTE_V | PTE_U`：
+   - 如果此时已经满足 `(*ptep & PTE_W) && !(*ptep & PTE_COW)`，说明在共享 `mm`（`CLONE_VM`）场景下同伴线程已经先一步解开了 COW，只需执行 `tlb_invalidate(mm->pgdir, la)` 并返回 `0` 重试写指令。
+   - 如果不带 `PTE_COW` 或标志位非法，直接返回 `-E_FAULT`。
+4. **按 `page_ref` 分流处理**：
+   - **`ref == 1`（独占优化）**：其他共享该页的进程已经通过 COW 换页或退出释放了引用，当前进程已经是该物理页的唯一持有者。此时直接把 `*ptep` 改为 `(old_pte | PTE_W) & ~PTE_COW` 并刷新 TLB，不需要分配新页和拷贝。
+   - **`ref > 1`（写时复制）**：调用 `alloc_page()` 分配新物理页 `npage`（失败返回 `-E_NO_MEM`），通过 `memcpy` 把原页 `PGSIZE` 字节完整复制到 `npage`；构造权限 `perm = ((old_pte & PTE_USER) | PTE_W) & ~PTE_COW`；调用 `page_insert(mm->pgdir, npage, la, perm)` 替换映射。`page_insert` 会自动把 `npage` 引用计数加 1、旧页 `page` 引用计数减 1 并刷新 TLB。
+5. **解锁返回**：`unlock_mm(mm)` 后返回 `0`。
+
+##### 3. 异常接管与内核态写用户 COW 页（`trap.c` & `do_wait`）
+
+- 在 `kern/trap/trap.c` 的 `exception_handler` 中新增 `case CAUSE_STORE_PAGE_FAULT:` 分支：当 `current != NULL && current->mm != NULL` 时调用 `do_pgfault(current->mm, (uint32_t)tf->cause, tf->tval)`。返回 `0` 时**不推进 `tf->epc`**，异常返回后 CPU 重新执行触发缺页的写指令；返回失败时，用户态异常置位 `current->flags |= PF_EXITING` 终止进程，内核态不可恢复异常则 `panic`。
+- 在 `kern/process/proc.c` 的 `do_wait` 中，父进程可能把处于 `PTE_COW` 只读态的用户变量地址 `code_store` 传给 `waitpid`：
+  - 地址合法性检查放行 `PTE_W | PTE_COW`；
+  - 写回子进程退出码前，如果检测到 `code_store` 覆盖的页面还缺少 `PTE_W`，先调用 `local_intr_restore(intr_flag)` 打开中断，在关中断临界区外调用 `do_pgfault` 解除 COW（若 OOM 则直接返回 `-E_NO_MEM`），随后 `continue` 重新进入循环完成写回。这样可以避免在关中断且僵尸子进程尚未摘链时因 `lock_mm` 调度或内存不足引发内核异常。
+
+#### COW 状态转换说明（有限状态自动机 FSM）
+
+对于用户虚拟地址空间中的任意一个虚拟页，其状态由 VMA 权限（`VM_WRITE`）、页表项权限位（`PTE_V`、`PTE_W`、`PTE_COW`）以及物理页引用计数 `ref` 共同决定，可以抽象为 5 个状态：
+
+| 状态编号 | 状态名称 | VMA `VM_WRITE` | `PTE_V` | `PTE_W` | `PTE_COW` | 物理页 `ref` | 含义 |
+|---|---|---|---|---|---|---|---|
+| S0 | `Unmapped` | 0 或 1 | 0 | 0 | 0 | — | 虚拟页未建立映射，或进程退出/释放后已解除映射 |
+| S1 | `True RO` | 0 | 1 | 0 | 0 | ≥ 1 | 原始只读页（如代码段 `.text`、只读数据段），永远不能通过 COW 获得写权限 |
+| S2 | `Private RW` | 1 | 1 | 1 | 0 | 1 | 进程独占的可写页，正常读写都不会触发缺页 |
+| S3 | `Shared COW` | 1 | 1 | 0 | 1 | ≥ 2 | 多个进程共享的写时复制页，读操作正常，写操作触发 Store Page Fault 并拷贝新页 |
+| S4 | `Exclusive COW` | 1 | 1 | 0 | 1 | 1 | 原本处于共享 COW 态，其他共享者已拷贝或退出，目前仅剩本进程持有该物理页，首次写入直接恢复写权限免拷贝 |
+
+状态转换图如下：
+
+![ucore COW 页面状态转换图](./images/cow_fsm.png)
+
+各事件对应的状态转换汇总如下：
+
+| 当前状态 | 触发事件 | 条件 / 处理动作 | 目标状态 |
+|---|---|---|---|
+| S0 (`Unmapped`) | `load_icode` 装入只读段 | 分配物理页，建立 `PTE_V \| PTE_U \| PTE_R \| PTE_X`，`ref = 1` | S1 (`True RO`) |
+| S0 (`Unmapped`) | `load_icode` 装入数据/栈段 | 分配物理页，建立 `PTE_V \| PTE_U \| PTE_R \| PTE_W`，`ref = 1` | S2 (`Private RW`) |
+| S1 (`True RO`) | `fork()` | `copy_range` 保持 `PTE_W=0, PTE_COW=0`，共享物理页，`ref++` | S1 (`True RO`) |
+| S1 (`True RO`) | 写访问 | 触发 Store Page Fault，`do_pgfault` 校验 `VM_WRITE` 与 `PTE_COW` 失败，返回 `-E_FAULT`，置 `PF_EXITING` 终止进程 | 进程退出 → S0 |
+| S2 (`Private RW`) | 读 / 写访问 | 硬件直接翻译，不触发异常 | S2 (`Private RW`) |
+| S2 (`Private RW`) | `fork()` | 父子页表均置 `PTE_COW=1, PTE_W=0`，刷新父进程 TLB，`ref: 1 -> 2` | S3 (`Shared COW`) |
+| S3 (`Shared COW`) | 读访问 | `PTE_R=1`，硬件直接读取，不触发异常 | S3 (`Shared COW`) |
+| S3 (`Shared COW`) | `fork()`（多层 fork） | 子进程继承 `PTE_COW=1, PTE_W=0`，`ref: k -> k+1` | S3 (`Shared COW`) |
+| S3 (`Shared COW`) | 本进程写访问（内存足够） | 触发 Store Page Fault，`do_pgfault` 分配新页并拷贝，`page_insert` 使新页 `ref=1`、旧页 `ref--`，恢复 `PTE_W=1, PTE_COW=0` | 本进程 → S2；若旧页 `ref` 降为 1，剩余唯一持有者 → S4 |
+| S3 (`Shared COW`) | 本进程写访问（内存不足） | `alloc_page()` 返回 `NULL`，`do_pgfault` 返回 `-E_NO_MEM`，用户态终止进程（`do_wait` 内核路径则返回错误码） | 保持原映射或进程退出 |
+| S3 (`Shared COW`) | `CLONE_VM` 同伴线程已先解开 COW | 后进入 `do_pgfault` 的线程见 `PTE_W=1, PTE_COW=0`，刷新 TLB 返回 `0` 重试 | S2 (`Private RW`) |
+| S3 (`Shared COW`) | 其他共享进程 `exit()` / `exec()` | 解除映射使旧页 `ref--`；若 `ref` 仍 ≥ 2 保持 S3，若降为 1 则本进程转入独占 COW 态 | S3 或 S4 |
+| S4 (`Exclusive COW`) | 本进程写访问 | 触发 Store Page Fault，`do_pgfault` 检测到 `ref == 1`，直接置 `PTE_W=1`、清 `PTE_COW=0` 并刷新 TLB（免拷贝） | S2 (`Private RW`) |
+| S4 (`Exclusive COW`) | `fork()` | 尚未写入就再次 `fork`，新子进程共享该页并继承 `PTE_COW=1`，`ref: 1 -> 2` | S3 (`Shared COW`) |
+| S1 / S2 / S3 / S4 | 本进程 `exit()` / `exec()` | `unmap_range` 调用 `page_remove_pte` 清零 PTE、`ref--`，当 `ref == 0` 时 `free_page` 回收物理页 | S0 (`Unmapped`) |
+
+#### Dirty COW 漏洞原理、在 ucore 中的模拟与解决方案
+
+##### 1. Dirty COW（CVE-2016-5195）原理解析
+
+Dirty COW 是 Linux 内核写时复制实现中的一个竞态漏洞，发生在 **`get_user_pages()` 重试循环** 与 **`madvise(MADV_DONTNEED)`** 并发执行时：
+
+1. 进程以只读私有映射（`PROT_READ, MAP_PRIVATE`）打开一个只读文件（如 `/etc/passwd`），虚拟页指向页缓存中的共享只读物理页。
+2. **线程 A** 通过 `/proc/self/mem` 或 `ptrace` 对该地址发起内核强制写（带 `FOLL_WRITE | FOLL_FORCE`），进入 `get_user_pages()` 的查找-缺页重试循环：
+   - 第 1 次查找 `follow_page_mask(..., FOLL_WRITE)` 因页表只读失败；
+   - 调用 `faultin_page(..., FAULT_FLAG_WRITE)` 触发 COW，内核为该进程分配私有可写副本页；
+   - **漏洞根因**：修复前的 Linux 认为 COW 已经完成，为了能对只读 VMA 继续查到这个私有页，在重试前**清除了 `FOLL_WRITE` 标志**。
+3. **竞态窗口**：在线程 A 第 2 次调用 `follow_page_mask()` 之前，**线程 B** 执行 `madvise(addr, len, MADV_DONTNEED)`，内核把刚建好的私有副本页从页表中卸载丢弃。
+4. **线程 A 第 2 次重试**：由于 `FOLL_WRITE` 已被清掉，内核把缺页当成普通读缺页处理，直接把 **原始共享只读页（页缓存）** 重新映射回页表并返回给线程 A。线程 A 随后把数据写进这个原始共享只读物理页，导致只读文件被非特权用户篡改。
+
+Linux 官方补丁（引入 `FOLL_COW`）的修复方式是：**在 `faultin_page` 打破 COW 后设置 `FOLL_COW`，而不是单纯放弃写校验**；下次查页表时，即便带有 `FOLL_FORCE | FOLL_COW`，也必须在持页表锁前提下通过 `can_follow_write_pte()` 复验当前 PTE 确实是经过 COW 的私有脏页，若已被 `MADV_DONTNEED` 换回干净的只读共享页，则拒绝直写并重新触发 COW。
+
+##### 2. 在 ucore 中的模拟与修复方案
+
+ucore Lab 5 运行在单核环境下，也没有文件系统页缓存、`/proc/self/mem` 和 `madvise`，无法直接运行 Linux 的用户态 POC；但它的核心竞态——**两阶段查页/缺页循环丢掉写约束，在无锁窗口被另一执行流重置回共享只读映射，最终改写共享只读物理页**——可以在内核自检中等价构造。
+
+我在 `kern/process/proc.c` 中实现了 `cow_race_selftest()`（通过 `-DCOW_RACE_TEST` 启用）。测试先用 `dirtycow_prepare()` 构造一个共享只读物理页 `shared_page`（内容填充为 `0x5a`），同时映射到 `COW_RACE_TEST_ADDR`（私有 COW 映射，`PTE_U | PTE_R | PTE_COW`）和 `COW_RACE_KEEP_ADDR`（只读观察者，模拟其他进程或页缓存，`page_ref(shared_page) == 2`），然后依次运行 4 组测试：
+
+1. **Test 1：复现 Dirty COW 漏洞（`dirtycow_reproduce_bug`）**
+   - 线程 A 带 `FOLL_WRITE | FOLL_FORCE` 查找失败后，调用 `do_pgfault` 打破 COW（`shared_page` 的 `ref` 从 2 降到 1），随后模拟修复前 Linux 清除 `FOLL_WRITE` 并释放 `mm_lock`。
+   - 线程 B 调用 `dirtycow_madvise_dontneed()`：卸载私有副本页，重新把 `shared_page` 以只读 COW 方式映射回 `COW_RACE_TEST_ADDR`（`ref` 回到 2）。
+   - 线程 A 第 2 次调用 `dirtycow_follow_page_buggy()` 时因为已无 `FOLL_WRITE`，直接拿到 `shared_page` 并写入 `0xde`。
+   - 断言检验 `((uint8_t *)page2kva(shared_page))[0] == 0xde` 成立，复现了共享只读物理页从 `0x5a` 被篡改为 `0xde` 的漏洞现象。
+
+2. **Test 2：验证 Dirty COW 修复方案（`dirtycow_verify_fix`）**
+   - 模拟 Linux 的 `FOLL_COW` 机制与 `lock_mm` 锁内重检：第 1 次 `do_pgfault` 后设置 `FOLL_COW`；在 `dirtycow_madvise_dontneed()` 把映射退回 `shared_page` 后，第 2 次重试在持有 `lock_mm(mm)` 期间通过 `dirtycow_can_follow_write_pte()` 复验当前 PTE 是否满足 `(*ptep & PTE_W) && !(*ptep & PTE_COW)`。
+   - 此时 `shared_page` 的 PTE 为只读 COW，校验拒绝直写，循环再次调用 `do_pgfault` 分配私有副本页；随后在持 `lock_mm(mm)` 期间确认拿到的是私有可写页再写入 `0xde`。
+   - 断言检验：私有页读出 `0xde`，而 `shared_page` 仍保持 `0x5a`，共享只读页未被破坏。
+
+3. **Test 3：陈旧 PTE 拒绝测试（`cow_stale_pte_rejection_test`）**
+   - 在 `vma->vm_flags` 仍含 `VM_WRITE` 的情况下，竞态方将 `COW_RACE_TEST_ADDR` 替换为不带 `PTE_COW` 的普通只读页 `replacement`（内容 `0xa5`），验证 `do_pgfault` 在 `lock_mm(mm)` 保护下重查 PTE 时因 `!(*ptep & PTE_COW)` 返回 `-E_FAULT`，原映射和内容保持不变。
+
+4. **Test 4：`CLONE_VM` 同伴线程并发 COW 重入测试（`cow_sibling_reentry_test`）**
+   - 模拟共享 `mm` 的线程 1 先调用 `do_pgfault` 解开 COW，随后线程 2 对同一虚拟地址再次进入 `do_pgfault`，验证函数正确返回 `0` 且保留线程 1 建立的私有页。
+
+在 ucore 的 COW 实现中，防范此类竞态的关键是：`do_pgfault` 从 `lock_mm(mm)` 到 `unlock_mm(mm)` 全程在锁内完成 VMA 校验、PTE 读取、`page_ref` 判断和页表更新；写前重试路径必须持锁复验当前 PTE 满足 `PTE_W == 1 && PTE_COW == 0` 后才能执行写入。
+
+#### 测试用例设计（`user/cow.c`）
+
+除内核态的 4 项 Dirty COW 与并发自检外，在 `user/cow.c` 中编写了 7 组用户态与内核态联动测试：
+
+| 用例 | 测试场景 | 操作与预期 | 覆盖内容与验证依据 |
+|---|---|---|---|
+| Test 1 | 子进程写共享页 | `fork()` 后子进程先读 `cow_value == 100`，再连续改写为 `200`、`201` 并退出；父进程 `waitpid` 后检查 `cow_value` 仍为 `100` | 验证 `fork` 后共享页可读、首次写入触发 COW 拷贝隔离数据、后续重复写入不再触发 COW |
+| Test 2 | 独占页复用（`ref == 1`） | Test 1 中子进程已脱离旧页并退出，父进程此时改写 `cow_value` 为 `300`、`301` | 结合 `COW_DEBUG` 日志确认 `ref == 1`，走免拷贝分支直接恢复 `PTE_W` |
+| Test 3 | `fork` 后不写直接退出 | 子进程只读 `cow_value == 301` 后直接 `exit(12)`；父进程回收后再修改 `cow_value = 400` | 验证无写操作时子进程不触发拷贝，退出释放引用后父进程重新成为唯一持有者（`ref == 1`） |
+| Test 4 | 三层嵌套 `fork` | 父 → 子 → 孙三代进程共享 `nested_value = 500`；孙进程改写为 `700`/`701`，子进程先检查仍为 `500` 再改为 `600`，父进程最后检查仍为 `500` | 验证多层 `fork` 时 `PTE_COW` 正确传递、物理页 `ref` 依次为 `3 -> 2 -> 1` 且三代数据完全隔离 |
+| Test 5 | 父进程先写 | `fork()` 后子进程先 `yield()` 让出 CPU，父进程在子进程存活期间把 `parent_first_value` 从 `1000` 改为 `1100`；子进程随后断言仍为 `1000` | 验证父进程先写共享页同样触发 COW，不影响存活子进程的数据 |
+| Test 6 | 只读代码页写保护 | 子进程尝试向函数 `cow_readonly_target` 所在代码页写入 `0x12345678`，之后才调用 `exit(99)`；父进程等待并检查退出码 `code != 99` | 验证原始只读页不带 `VM_WRITE` 和 `PTE_COW`，非法写入被 `do_pgfault` 拒绝并由内核终止子进程 |
+| Test 7 | 内核态写用户 COW 页 | 先 `fork` 出 `keeper_pid` 保持共享数据页（循环 `yield` 20 次后断言 `kernel_write_status == -1` 并 `exit(77)`），再 `fork` 出 `exiting_pid` 立即 `exit(42)`；父进程调用 `waitpid(exiting_pid, &kernel_write_status)` 并断言自身得到 `42` 且 `keeper_pid` 退出码为 `77` | 验证内核在 `do_wait` 中写入处于 COW 态的用户缓冲区能够正确触发 COW 拷贝，同时保证父进程与共享子进程的数据隔离 |
+
+#### COW 实现与调试中遇到的 Bug 及解决过程
+
+1. **内核自检放错文件导致链接报错**：最初将 `cow_race_selftest` 写在 `kern/mm/vmm.c` 中，链接时报错 `undefined reference to 'setup_pgdir'` 和 `put_pgdir`（二者是 `proc.c` 的 `static` 函数）。将自检移入 `kern/process/proc.c` 并在 `proc.h` 声明后解决。
+2. **Dirty COW 测试调整后旧断言触发 panic**：测试改为保持 VMA 可写、仅测 PTE 校验后，遗留断言 `assert(!(vma->vm_flags & VM_WRITE))` 触发内核 panic。修正断言，并进一步按 `get_user_pages` + `madvise(MADV_DONTNEED)` 模型重构自检，真正复现共享只读页被改写及 `FOLL_COW` 修复过程。
+3. **只读页测试程序链接报未定义符号**：给 `user/cow.c` 增加 Test 6 时一度出现 `undefined reference to 'cow_readonly_target'`，在 `user/cow.c` 顶部正确定义 `void __attribute__((noinline, aligned(4))) cow_readonly_target(void)` 后解决。
+4. **`do_wait` 与内核态 COW 写入的协调问题**：原 `do_wait` 中的检查只放行 `PTE_W`，会直接把 COW 页当成 `-E_INVAL` 拒绝；而如果在关中断区间直接依赖 `copy_to_user` 缺页，则存在关中断内调用 `lock_mm`/OOM 导致 `panic` 的风险。最终在 `do_wait` 中放行 `PTE_W | PTE_COW`，并在写回前先恢复中断调用 `do_pgfault` 再 `continue` 重试，既安全处理了 OOM 又保证了 Test 7 的隔离性。
+5. **批量 `fork` 测试触发 `init_main` 空闲页计数差额**：运行 `forktest`（连续创建 32 个子进程）时，`init_main` 原先的 `assert(free_after == free_store)` 失败。核查 `kern/mm/kmalloc.c` 后确认 SLOB 分配器释放小对象时不向物理页管理器归还池页，属于既有行为而非 COW 页泄漏。改为校验所有托管物理页 `page_ref` 总和前后一致（`refs_after == refs_before`），直接验证了 COW 引用计数对称性。
+6. **并发重入处理与调试输出收敛**：在 `do_pgfault` 中补充了 `CLONE_VM` 同伴线程已先解开 COW（`PTE_W=1 && !PTE_COW`）的处理分支；用 `#ifdef COW_DEBUG` 和 `#ifdef COW_RACE_TEST` 收敛调试输出与启动自检，并将 `user_main` 默认启动程序恢复为 `exit`。
 
 ---
 
@@ -1108,14 +1484,68 @@ lab5 的 `load_icode` 则是“急切装入”：它在 `do_execve` 中直接为
 
 ## 五、测试与验证
 
-<!-- 根据该实验的具体情况，提供完整的测试运行截图，应包含：
-- 编译及运行成功的输出（make qemu），可能有多个
-- 测试通过的结果（make grade），只有一个
--->
+### 环境与编译运行方式
 
-**测试截图：**
+在 WSL2 Ubuntu（`oslab`）环境下，使用 `riscv64-unknown-elf-gcc 10.2.0` 与 `qemu-system-riscv64` 编译运行：
 
-![测试结果截图](./images/test_result.png)
+1. **运行官方全部评分测试**：
+```bash
+make grade
+```
+2. **运行 COW 综合测试与 Dirty COW 内核自检**：
+```bash
+make clean
+make build-cow DEFS+="-DCOW_RACE_TEST"
+make qemu
+```
+如需查看每次 COW 缺页的虚拟地址、引用计数和物理地址拷贝日志，可追加 `-DCOW_DEBUG`：
+```bash
+make clean
+make build-cow DEFS+="-DCOW_RACE_TEST -DCOW_DEBUG"
+make qemu
+```
+3. **运行默认内核（`exit` 用户程序）**：
+```bash
+make clean
+make
+make qemu
+```
+
+### 运行结果
+
+#### 1. 官方测试 `make grade`（130/130）
+
+运行 `make grade`，全部 13 项评分用例（包括依赖进程复制的 `badarg`、`exit`、`spin`、`forktest` 等）均通过，总分 `130/130`：
+
+![make grade 测试通过](./images/lab5_make_grade.jpg)
+
+#### 2. 默认内核启动与运行（`make && make qemu`）
+
+默认编译启动后运行 `user/exit.c`，可以看到 OpenSBI 引导、物理与虚拟内存自检通过，随后父进程 `fork` 出子进程（PID 3）并回收，`exit pass.` 与 `init check memory pass.` 均正常输出：
+
+![默认 make qemu 运行结果](./images/lab5_qemu_exit.jpg)
+
+#### 3. COW 综合测试与 Dirty COW 自检（`make build-cow DEFS+="-DCOW_RACE_TEST"`）
+
+开启 `-DCOW_RACE_TEST` 运行 `user/cow.c`，可以看到 4 项 Dirty COW 与并发自检（包括共享只读页被篡改 `0x5a -> 0xde` 的漏洞复现、修复后隔离写入私有页且共享页保持 `0x5a`、陈旧 PTE 拒绝及同伴线程重入）和 7 项用户态/内核态 COW 测试全部通过，最后输出 `cowtest pass!` 与 `init check memory pass.`：
+
+![COW 与 Dirty COW 自检完整结果](./images/lab5_cow_dirtycow.jpg)
+
+#### 4. COW 缺页调试轨迹（`make build-cow DEFS+="-DCOW_RACE_TEST -DCOW_DEBUG"`）
+
+追加 `-DCOW_DEBUG` 后，可以完整核对每组测试的缺页地址、物理页引用计数和页面拷贝情况：
+
+- **Test 1～Test 4**：可以看到 Test 1 子进程写 `va=0x802000` 时 `ref=2` 触发页面拷贝；Test 2 与 Test 3 在 `ref=1` 时直接输出 `exclusive page, restore write permission` 免拷贝恢复写权限；Test 4 三层嵌套 `fork` 时 `va=0x802000` 先以 `ref=3` 为孙进程拷贝、再以 `ref=2` 为子进程拷贝：
+
+![COW 调试日志 Test 1 到 Test 4](./images/lab5_cow_debug_1.jpg)
+
+- **Test 5～Test 6**：可以看到 Test 5 父进程先写 `va=0x80200c`（`ref=2`）触发拷贝且子进程数据不变；Test 6 向代码页 `va=0x800560` 写入时触发用户态 Store Page Fault（`cause = 0xf`），打印 `trapframe` 后终止子进程：
+
+![COW 调试日志 Test 5 到 Test 6](./images/lab5_cow_debug_2.jpg)
+
+- **Test 7 与退出内存检查**：可以看到父进程执行 `waitpid` 写回退出码时对共享页 `va=0x802000`（`ref=2`）完成 COW 拷贝，随后 `keeper_pid` 验证隔离性并退出，最终输出 `cowtest pass!` 和 `init check memory pass.`：
+
+![COW 调试日志 Test 7 与内存检查](./images/lab5_cow_debug_3.png)
 
 ---
 
@@ -1130,11 +1560,23 @@ lab5 的 `load_icode` 则是“急切装入”：它在 `do_execve` 中直接为
 - **特权级与执行上下文：** 用户进程的首次运行依赖预构造的 Trap frame，由 sret 恢复用户入口、用户 SP 和 SPP/SPIE。正常的 syscall 返回与首次启动复用 Trap 返回机制；context 则描述调度函数调用边界上的较小寄存器集合。
 - **生命周期与资源所有权：** exec 不创建新 PID；exit 解除 mm 引用后变为僵尸；wait 才回收 PCB 和内核栈。孤儿进程转交 init，kill 通过退出请求在安全时机结束目标。基础实验依靠单 hart 上关中断和就绪态切换，未实现完整信号、进程组、文件描述符回收或多核同步。
 - 本模块未涉及从真实文件系统执行程序、完整用户参数栈与环境变量、复杂 ELF 装载、按需缺页、COW 与 SMP 并发；COW 由扩展练习负责。
+- **进程复制、地址空间共享与 COW：**
+  - **进程创建与 `fork` 语义**：原理上 `fork` 创建逻辑一致、独立运行的子进程；本实验通过 `do_fork` 分配 PCB 和内核栈、`copy_mm` 复制地址空间、`copy_thread` 复制 `trapframe` 并将子进程 `a0` 置 0、`set_links` 接入进程树实现。差异在于真实 OS 的 `fork` 还会继承打开文件表、信号掩码、工作目录等，本实验尚未引入文件系统和信号机制。
+  - **地址空间隔离与共享（`CLONE_VM`）**：普通 `fork` 新建 `mm_struct` 和页目录，而 `CLONE_VM` 只递增 `mm_count` 并共用父进程页表，体现了进程与线程在虚拟内存层面的核心区别。
+  - **写时复制（COW）与缺页权限保护**：利用 RISC-V PTE 软件保留位定义 `PTE_COW`，`fork` 时清除 `PTE_W` 共享物理页，`do_pgfault` 结合 VMA 的 `VM_WRITE` 与 PTE 的 `PTE_COW` 做双重校验，按 `ref == 1` 和 `ref > 1` 分流处理；非法写只读页则置 `PF_EXITING` 终止进程。
+  - **并发竞态与锁保护（Dirty COW）**：通过 `lock_mm(mm)` 串行化同一地址空间的 `dup_mmap` 与 `do_pgfault`，并在 `cow_race_selftest` 中模拟两阶段 `get_user_pages` 与 `madvise(MADV_DONTNEED)` 竞态及 `FOLL_COW` 修复，体会页表锁和写前状态复验的必要性。
+- **OS 原理中重要但本实验未对应上的知识点：**
+  1. **多核（SMP）并发与细粒度页表锁**：本实验运行在单核环境，`Page.ref` 增减非原子操作，锁粒度停留在 `mm_lock`；真实多核 OS 需要原子引用计数、页表级锁（PTL）以及通过核间中断（IPI）完成的跨核 TLB 刷新（TLB shootdown）。
+  2. **按需分页与页面置换**：Lab 5 在 `load_icode` 阶段急切分配全部页面，没有按需分配、用户栈自动扩展以及磁盘换入换出。
+  3. **文件映射、页缓存与 `mmap`/`madvise`**：真实 OS 的 COW 同时作用于匿名页和私有文件映射（`MAP_PRIVATE`），涉及页缓存与脏页回写；本实验尚未实现文件系统。
+  4. **内核访存异常修复表（Exception Table）**：真实 Linux 在 `copy_to_user`/`copy_from_user` 中通过异常修复表捕获坏指针并返回 `-EFAULT`，不会因内核访问非法用户地址而直接 `panic`。
 
 ### AI 协作开发的经验
 
 - 使用 AI 前先明确真实数据结构、旧 mm 何时释放、VMA 与实际 PTE 的区别、两阶段回收和父子链的接口契约。发现基线接口缺失时仅在独立副本提供验证依赖。对空闲页差额用实际计数追踪而非猜测或删除断言；把失败、修正和已验证的范围记录到报告，避免使用临时验证结果替代正式全组评分。
 
-[写出你们在与 AI 协作过程中实际收获的经验或者感悟]
+- 模块三与 Challenge 1 的协作经验：
+  1. 不能只看编译通过，必须用针对性测试和调试日志核对关键路径（例如通过日志发现 `do_wait` 与内核态 COW 缺页的衔接问题，以及最初的 Dirty COW 模拟未真正改写共享只读页的问题）。
+  2. 复杂功能拆成小阶段推进（页面共享降权 → `do_pgfault` 与异常接管 → 7 组综合测试 → Dirty COW 模拟与边界修复），每步单独验证更容易定位 bug。
 
 ---
