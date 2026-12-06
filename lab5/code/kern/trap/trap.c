@@ -119,6 +119,7 @@ void interrupt_handler(struct trapframe *tf) {
         // 再累加计数，避免只计数而遗漏下一次事件设置。
         clock_set_next_event();
         ticks++;
+        if (current != NULL) current->need_resched = 1;
         // 计数到达 TICK_NUM 的整数倍时输出一次统计信息。
         if (ticks % TICK_NUM == 0) {
             print_ticks();
@@ -211,6 +212,19 @@ void exception_handler(struct trapframe *tf) {
                 // A failed kernel-mode fault indicates a kernel error.
                 panic("unhandled kernel Store Page Fault: addr = 0x%lx, ret = %d", (unsigned long)tf->tval, ret);
             }
+            break;
+        case CAUSE_FETCH_ACCESS:
+        case CAUSE_LOAD_ACCESS:
+        case CAUSE_STORE_ACCESS:
+        case CAUSE_FETCH_PAGE_FAULT:
+        case CAUSE_LOAD_PAGE_FAULT:
+            print_trapframe(tf);
+            if (!trap_in_kernel(tf) && current != NULL) {
+                current->flags |= PF_EXITING;
+                break;
+            }
+            panic("Unrecoverable kernel memory fault at 0x%lx",
+                  (unsigned long)tf->tval);
             break;
         case CAUSE_ILLEGAL_INSTRUCTION: {
             // 先保存原异常地址用于诊断，再按实际指令长度推进返回地址。

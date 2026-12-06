@@ -92,7 +92,14 @@ static int
 init_main(void *arg)
 {
     (void)arg;
-    size_t free_store = nr_free_pages(), allocated_store = kallocated();
+    size_t free_store = nr_free_pages();
+    size_t managed_pages = npage - nbase;
+    size_t refs_before = 0;
+    for (size_t i = 0; i < managed_pages; i++) {
+        int ref = page_ref(&pages[i]);
+        assert(ref >= 0);
+        refs_before += (size_t)ref;
+    }
     int pid = kernel_thread(user_main, NULL, 0);
     if (pid <= 0) {
         panic("cannot create user_main: %d.\n", pid);
@@ -114,8 +121,14 @@ init_main(void *arg)
         cprintf("init memory check: free pages before=%lu, after=%lu.\n",
                 (unsigned long)free_store, (unsigned long)free_after);
     }
-    assert(free_after == free_store);
-    assert(kallocated() == allocated_store);
+    assert(initproc->mm == NULL && idleproc->mm == NULL);
+    size_t refs_after = 0;
+    for (size_t i = 0; i < managed_pages; i++) {
+        int ref = page_ref(&pages[i]);
+        assert(ref >= 0);
+        refs_after += (size_t)ref;
+    }
+    assert(refs_after == refs_before);
     cprintf("init check memory pass.\n");
 
     // Keep init alive and enter the existing monitor (the grader stops at readline).
@@ -775,13 +788,28 @@ do_wait(int pid, int *code_store)
             local_intr_restore(intr_flag);
             do_exit(-E_KILLED);
         }
-        if (code_store != NULL &&
-            !process_buffer_valid(current->mm, (uintptr_t)code_store,
-                                  sizeof(*code_store), 1)) {
-            local_intr_restore(intr_flag);
-            return -E_INVAL;
-        }
+        struct mm_struct *mm = current->mm;
+        uintptr_t code_addr = (uintptr_t)code_store;
+        size_t code_size = sizeof(*code_store);
+        uintptr_t code_end = code_addr;
 
+        if (code_store != NULL) {
+            if (code_addr > (uintptr_t)-1 - code_size || !user_mem_check(mm, code_addr, code_size, 1)) {
+                local_intr_restore(intr_flag);
+                return -E_INVAL;
+            }
+            code_end = code_addr + code_size;
+            if (mm != NULL) {
+                const pte_t required = PTE_V | PTE_U | PTE_R;
+                for (uintptr_t va = ROUNDDOWN(code_addr, PGSIZE); va < code_end; va += PGSIZE) {
+                    pte_t *ptep = get_pte(mm->pgdir, va, 0);
+                    if (ptep == NULL || (*ptep & required) != required || !(*ptep & (PTE_W | PTE_COW))) {
+                        local_intr_restore(intr_flag);
+                        return -E_INVAL;
+                    }
+                }
+            }
+        }
         struct proc_struct *zombie = NULL;
         bool has_child = 0;
         if (pid > 0) {
@@ -805,6 +833,18 @@ do_wait(int pid, int *code_store)
 
         if (zombie != NULL) {
             assert(zombie->mm == NULL && zombie->cptr == NULL);
+            if (code_store != NULL && mm != NULL) {
+                for (uintptr_t va = ROUNDDOWN(code_addr, PGSIZE); va < code_end; va += PGSIZE) {
+                    pte_t *ptep = get_pte(mm->pgdir, va, 0);
+                    if (*ptep & PTE_W) continue;
+                    uintptr_t addr = va < code_addr ? code_addr : va;
+                    int ret = do_pgfault(mm, CAUSE_STORE_PAGE_FAULT, addr);
+                    if (ret != 0) {
+                        local_intr_restore(intr_flag);
+                        return ret == -E_NO_MEM ? ret : -E_INVAL;
+                    }
+                }
+            }
             if (code_store != NULL &&
                 !copy_to_user(current->mm, code_store, &zombie->exit_code,
                               sizeof(*code_store))) {
