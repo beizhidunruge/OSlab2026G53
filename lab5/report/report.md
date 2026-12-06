@@ -1108,14 +1108,136 @@ lab5 的 `load_icode` 则是“急切装入”：它在 `do_execve` 中直接为
 
 ## 五、测试与验证
 
-<!-- 根据该实验的具体情况，提供完整的测试运行截图，应包含：
-- 编译及运行成功的输出（make qemu），可能有多个
-- 测试通过的结果（make grade），只有一个
--->
+### 5.1 测试环境与测试方式
+
+所有测试均在 `/home/oslab/Lab/lab5/code` 下完成，编译命令为：
+
+```bash
+make clean
+make -j$(nproc)
+```
+
+测试分为两部分：
+
+1. **`make qemu`**：启动 ucore，运行默认的 `exit` 用户程序，检查内核初始化、第一个用户进程、`fork/exit/wait` 链路是否正常；
+2. **`make grade`**：使用课程提供的 `tools/grade.sh` 自动注入 `tools/test_lab5.c`，在 `/tmp/lab5_grade` 的临时副本中依次运行 13 个用户程序，检查退出状态和串口输出。
+
+`make grade` 会先清理并复制工程，不会修改工作区源码；评分结束后需要重新 `make` 才能继续调试。
+
+### 5.2 `make qemu`：默认 `exit` 用户程序
+
+**执行命令：**
+
+```bash
+cd /home/oslab/Lab/lab5/code
+make qemu
+```
+
+**关键输出：**
+
+```text
+memory management: default_pmm_manager
+physical memory map (DTB): [0x0000000080000000, 0x0000000088000000)
+managed memory: [0x0000000080000000, 0x0000000088000000), npage=0x88000
+...
+check_alloc_page() succeeded!
+check_pgdir() succeeded!
+check_boot_pgdir() succeeded!
+use SLOB allocator
+kmalloc_init() succeeded!
+check_vma_struct() succeeded!
+check_vmm() succeeded.
+++ setup timer interrupts
+kernel_execve: pid = 2, name = "exit".
+I am the parent. Forking the child...
+I am parent, fork a child pid 3
+I am the child.
+I am the parent, waiting now..
+waitpid 3 ok.
+exit pass.
+all user-mode processes have quit.
+init check memory pass.
+Welcome to the kernel debug monitor!!
+Type 'help' for a list of commands.
+K>
+```
+
+**结果分析：**
+
+- `check_alloc_page()`、`check_pgdir()`、`check_boot_pgdir()` 通过，说明 lab2 的物理内存管理和页表建立/撤销逻辑在 lab5 中正常工作；
+- `check_vma_struct()`、`check_vmm()` 通过，说明 lab3/lab4 迁移后的虚拟内存结构和页表检查正常；
+- `kernel_execve: pid = 2, name = "exit".` 说明 `init_main → user_main → KERNEL_EXECVE(exit) → kernel_execve → do_execve → load_icode` 链路成功，第一个用户进程被装入并从用户态开始执行；
+- 父进程 fork 出 PID 3 的子进程，子进程输出 `I am the child.` 后退出；父进程 `waitpid 3` 成功并打印 `waitpid 3 ok.`，说明 `fork`、`exit`、`wait` 以及进程树回收链路正常；
+- `exit pass.` 是用户程序自身的断言全部通过的标志；
+- `all user-mode processes have quit.`、`init check memory pass.` 说明所有用户进程退出后，`initproc` 对空闲页数量和引用计数的检查通过，没有明显的页泄漏或重复释放；
+- 最后的 `K>` 是内核 `kmonitor` 的提示符，不是错误；在 QEMU `-nographic` 模式下按 `Ctrl-A` 再按 `x` 退出。
+
+**运行截图：**
+
+![make qemu 运行结果](./images/qemu.png)
+
+### 5.3 `make grade`测试结果
+
+**执行命令：**
+
+```bash
+cd /home/oslab/Lab/lab5/code
+make grade 2>&1 | tee /tmp/lab5_grade.log
+```
+
+构建阶段会出现两条警告：`kern/mm/kmalloc.c` 中 `kva2page` 的 `int-conversion` 警告，以及 `user/testbss.c` 中故意越界写入导致的数组越界警告。前者是基线代码的既有类型问题，后者是 `testbss` 用来测试 BSS 边界和非法写异常的设计；两者都不影响 `make grade` 的判定结果。
+
+**测试结果：**
+
+| 用户程序 | 主要覆盖内容 | 结果 |
+|---|---|---|
+| `badsegment` | 非法段/异常处理、用户程序加载 | OK |
+| `divzero` | 除零异常 | OK |
+| `softint` | 软件中断/异常 | OK |
+| `faultread` | 用户非法读 | OK |
+| `faultreadkernel` | 用户访问内核地址 | OK |
+| `hello` | 第一个用户进程、`sys_putc` | OK |
+| `testbss` | `load_icode` 的 BSS 清零 | OK |
+| `pgdir` | `sys_pgdir` 页表打印 | OK |
+| `yield` | `do_yield` 与调度 | OK |
+| `badarg` | `user_mem_check` 用户指针检查 | OK |
+| `exit` | `fork/exit/wait` 生命周期 | OK |
+| `spin` | `kill`、`wait` 与退出 | OK |
+| `forktest` | `do_fork`/`copy_mm`/`copy_range` | OK |
+
+最终输出：
+
+```text
+badsegment:              (1.0s)
+  -check result:                             OK
+  -check output:                             OK
+...
+forktest:                (1.1s)
+  -check result:                             OK
+  -check output:                             OK
+Total Score: 130/130
+```
+
+**结果分析：**
+
+- 13 个程序的 `check result` 和 `check output` 全部为 `OK`，`Total Score: 130/130`，说明 lab5 必做功能全部通过；
+- 异常类测试（`badsegment`、`divzero`、`softint`、`faultread`、`faultreadkernel`）通过，说明 lab3 的中断/异常处理在用户态场景下仍然正确，且 `exception_handler`/`syscall` 没有破坏原有异常路径；
+- `hello`、`testbss` 通过，说明 `do_execve`/`load_icode` 能正确解析 ELF、建立用户页表、复制代码段和数据段、清零 BSS 并进入用户态；
+- `pgdir` 通过，说明 `sys_pgdir` 与 `print_pgdir` 的页表遍历可用；
+- `yield`、`badarg` 通过，说明 `sys_yield`、`sys_wait` 的参数检查和用户指针检查生效；
+- `exit`、`spin`、`forktest` 通过，说明 `do_fork`、`copy_mm`、`copy_range`、`do_exit`、`do_wait`、`do_kill` 的配合正确，进程树、僵尸回收和地址空间复制没有破坏内核状态。
 
 **测试截图：**
 
-![测试结果截图](./images/test_result.png)
+![make grade 测试结果](./images/grade.png)
+
+### 5.4 测试结论
+
+- 内核启动、`pmm_init`、`vmm_init` 和 lab2/3/4 迁移代码均正常；
+- 第一个用户程序能够被 `load_icode` 正确装入并通过 `sret` 进入用户态；
+- 系统调用、`fork`、`exec`、`exit`、`wait`、`yield`、`kill` 组成的用户进程生命周期闭环正常；
+- 官方 `make grade` 结果为 **130/130**，没有失败项；
+- `make qemu` 默认 `exit` 程序的完整输出也通过了用户程序自身的断言。
 
 ---
 
@@ -1134,7 +1256,5 @@ lab5 的 `load_icode` 则是“急切装入”：它在 `do_execve` 中直接为
 ### AI 协作开发的经验
 
 - 使用 AI 前先明确真实数据结构、旧 mm 何时释放、VMA 与实际 PTE 的区别、两阶段回收和父子链的接口契约。发现基线接口缺失时仅在独立副本提供验证依赖。对空闲页差额用实际计数追踪而非猜测或删除断言；把失败、修正和已验证的范围记录到报告，避免使用临时验证结果替代正式全组评分。
-
-[写出你们在与 AI 协作过程中实际收获的经验或者感悟]
 
 ---
