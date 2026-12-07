@@ -1482,6 +1482,267 @@ lab5 的 `load_icode` 则是“急切装入”：它在 `do_execve` 中直接为
 
 ---
 
+### 分支任务：GDB 调试系统调用以及返回
+
+**负责人：** 2412591-贺翰林、2412604-刘泽民
+
+#### 1. 调试环境与三终端分工
+
+本任务沿用 Lab 2 的“双重 GDB”方案：一个 GDB 调试 guest ucore，另一个宿主 GDB 附加到 QEMU 进程，观察 QEMU 如何用软件模拟 `ecall` 和 `sret`。本地使用 VS Code 的三个 WSL2 终端：
+
+| 终端 | 作用 | 程序 |
+|---|---|---|
+| 终端 1（左） | 启动调试版 QEMU | `/home/oslab/qemu-debug/qemu-4.1.1/riscv64-softmmu/qemu-system-riscv64` |
+| 终端 2（右，QEMU-GDB） | 附加 QEMU 进程，调试 QEMU 源码 | 系统 `gdb` |
+| 终端 3（中，ucore-GDB） | 连接 QEMU 的 GDB stub，调试 ucore 和用户程序 | `riscv64-unknown-elf-gdb` |
+
+本地没有修改 Makefile，而是用命令行覆盖 `QEMU`：
+
+```bash
+cd /home/oslab/Lab/lab5/code
+make debug QEMU=/home/oslab/qemu-debug/qemu-4.1.1/riscv64-softmmu/qemu-system-riscv64
+```
+
+`make debug` 带 `-s -S`：QEMU 打开 1234 端口并暂停在启动状态，等待 GDB 连接。
+
+启动后用 `/proc/<pid>/exe` 确认运行的确实是调试版 QEMU：
+
+```bash
+pgrep -af '/home/oslab/qemu-debug/.*qemu-system-riscv64'
+readlink -f /proc/<pid>/exe
+```
+
+#### 2. QEMU-GDB 端设置
+
+终端 2 中：
+
+```gdb
+sudo gdb -q
+file /home/oslab/qemu-debug/qemu-4.1.1/riscv64-softmmu/qemu-system-riscv64
+attach <QEMU_PID>
+handle SIGPIPE nostop noprint
+handle SIGUSR1 nostop noprint pass
+set pagination off
+dir /home/oslab/qemu-debug/qemu-4.1.1
+b cpu_helper.c:544 if env->priv == 0
+c
+```
+
+`cpu_helper.c:544` 位于 `riscv_cpu_do_interrupt()` 内，是 U 态 `ecall` 的分支；`if env->priv == 0` 可以过滤启动阶段 OpenSBI 的 `ecall` 和内核态异常，只保留用户态系统调用。
+
+#### 3. ucore-GDB 端：停在用户态 `ecall` 前
+
+终端 3 中：
+
+```bash
+cd /home/oslab/Lab/lab5/code
+make gdb
+```
+
+在 guest GDB 中：
+
+```gdb
+set pagination off
+add-symbol-file obj/__user_exit.out
+display/6i $pc
+b user/libs/syscall.c:19
+c
+```
+
+`make gdb` 默认只加载 `bin/kernel` 的内核符号；用户程序是 Link-in-Kernel 的独立 ELF，必须用 `add-symbol-file obj/__user_exit.out` 手动加载用户符号，之后才能按 `user/libs/syscall.c` 行号下断点。
+
+命中用户 `syscall()` 后，连续执行 `si`，直到 `$pc` 指向 `ecall`。本地构建的实际位置是：
+
+```text
+0x80008e <syscall+44>: ecall
+```
+
+此时寄存器为：
+
+```text
+pc = 0x80008e
+sp = 0x7ffffe50
+a0 = 0x1e = 30   （SYS_putc）
+a1 = 0x49 = 73   （字符 'I'）
+```
+
+`a0=30` 说明这是用户程序 `exit.c` 第一条 `cprintf("I am the parent...")` 触发的 `sys_putc`；`a1=73` 正是字符 `'I'`。
+
+![用户态停在 ecall 前](./images/lab5_gdb_ecall_user.png)
+
+#### 4. 观测 `ecall`：U 态 → S 态
+
+终端 3 中执行一次：
+
+```gdb
+si
+```
+
+终端 2 自动停在：
+
+```text
+Breakpoint 1, riscv_cpu_do_interrupt (...) at cpu_helper.c:544
+```
+
+在终端 2 中观察：
+
+```text
+p env->priv     → 0（U 态）
+p/x env->pc     → 0x80008e
+n
+until 590
+p env->priv     → 1（S 态）
+p/x env->scause → 0x8
+p/x env->sepc   → 0x80008e
+p/x env->pc     → 0xffffffffc0200ec4
+```
+
+说明 QEMU 模拟的硬件陷入完成了：
+
+- `env->priv` 从 0（U）切到 1（S）；
+- `scause = 0x8`，即 `RISCV_EXCP_U_ECALL`；
+- `sepc = 0x80008e`，保存触发异常的 `ecall` 地址；
+- `pc = stvec` 指向的内核入口 `__alltraps` 附近；
+- `mstatus` 中保存原 `SIE` 到 `SPIE`，保存原特权级 0 到 `SPP`，并关闭 `SIE`。
+
+终端 3 随后停在内核 `__alltraps` 入口附近：
+
+```text
+pc      = 0xffffffffc0200ec8（__alltraps+4）
+scause  = 0x8
+sepc    = 0x80008e
+sstatus = 0x8000000000046020
+```
+
+`sstatus` 中 `SPP=0`、`SPIE=1`、`SIE=0`，与 QEMU 中写入的值一致。
+
+![QEMU 处理 ecall，priv 从 0 变为 1](./images/lab5_gdb_ecall_qemu.png)
+
+#### 5. 观测 `sret`：S 态 → U 态
+
+终端 2 删除 ecall 断点并准备观察 `sret`：
+
+```gdb
+d 1
+b helper_sret
+c
+```
+
+终端 3 在内核返回路径上打断点：
+
+```gdb
+b kern/trap/trapentry.S:134
+c
+```
+
+本地 `sret` 位于：
+
+```text
+0xffffffffc0200f8a <__trapret+86>: sret
+```
+
+停在 `sret` 前，查看内核已经恢复的返回现场：
+
+```text
+pc      = 0xffffffffc0200f8a
+sepc    = 0x800092
+sstatus = 0x8000000000046020
+a0      = 0
+sp      = 0x7ffffe50
+```
+
+与陷入时的 `sepc=0x80008e` 相比，`sepc` 已经变为 `0x800092`，正好是 `ecall` 的下一条指令 `sd a0,28(sp)`；这说明内核在 `exception_handler` 中执行了 `tf->epc += 4`，并把 `sys_putc` 的返回值 0 写回了 `a0`。`sstatus.SPP=0` 表示返回目标是 U 态；`sp` 已由 `RESTORE_ALL` 恢复为用户栈指针。
+
+终端 3 执行 `si` 后，终端 2 命中：
+
+```text
+Breakpoint 2, helper_sret (...) at op_helper.c:75
+```
+
+在终端 2 中执行到 `op_helper.c:101` 后：
+
+```text
+p env->priv     → 0
+p/x retpc       → 0x800092
+```
+
+`retpc` 来自 `env->sepc`；`helper_sret` 恢复 `mstatus` 中的 `SIE/SPIE/SPP`，调用 `riscv_cpu_set_mode(env, prev_priv)` 把特权级切回 U，并把 `retpc` 返回给 `cpu_pc`。终端 3 最终停在：
+
+```text
+0x800092 <syscall+48>: sd a0,28(sp)
+a0 = 0
+sp = 0x7ffffe50
+```
+
+系统调用完整回到用户态，返回值通过 `a0` 带回用户程序。
+
+![sret 前的用户态返回现场](./images/lab5_gdb_sret_before.png)
+
+![sret 后回到用户态](./images/lab5_gdb_sret_after.png)
+
+#### 6. 关键状态变化
+
+| 观测点 | 终端 | `env->priv` / 特权级 | `pc` | `sepc` | `scause` | `a0` |
+|---|---|---|---|---|---|---|
+| `ecall` 执行前 | 终端 3（ucore-GDB） | 0（U） | `0x80008e` | — | — | 30（`SYS_putc`） |
+| `riscv_cpu_do_interrupt` 结束 | 终端 2（QEMU-GDB） | 0 → 1（S） | `0xffffffffc0200ec4` | `0x80008e` | `0x8` | 30 |
+| `sret` 执行前 | 终端 3（ucore-GDB） | 1（S） | `0xffffffffc0200f8a` | `0x800092` | `0x8` | 0（返回值） |
+| `helper_sret` 结束 / 回到 U | 终端 2 & 3 | 1 → 0（U） | `0x800092` | `0x800092` | — | 0 |
+
+#### 7. QEMU 源码中的 `ecall` / `sret` 处理
+
+##### `ecall`：翻译阶段 + 执行阶段
+
+- **翻译阶段**：`target/riscv/insn_trans/trans_privileged.inc.c` 的 `trans_ecall()` 调用 `generate_exception(ctx, RISCV_EXCP_U_ECALL)`；`target/riscv/translate.c` 的 `generate_exception()` 先把 `cpu_pc` 设为当前指令地址，再生成 `gen_helper_raise_exception(cpu_env, 8)` 的 TCG 操作，并 `exit_tb(ctx)` 结束当前翻译块。
+- **执行阶段**：运行到 `ecall` 时调用 `helper_raise_exception()`，设置 `cs->exception_index = 8` 并退出执行循环；随后 `riscv_cpu_do_interrupt()` 完成硬件陷入：
+  1. 先按当前特权级修正异常号：`trans_ecall` 统一产生 `RISCV_EXCP_U_ECALL(8)`，`riscv_cpu_do_interrupt` 再用 `ecall_cause_map[env->priv]` 把 U 态映射为 8；
+  2. 根据 `medeleg` 判断是否委派给 S 态；
+  3. 保存 `sepc = env->pc`、`scause = cause`、`sstatus.SPP/SPIE/SIE`；
+  4. `env->pc = stvec`，调用 `riscv_cpu_set_mode(env, PRV_S)` 切到 S 态。
+
+##### `sret`：翻译阶段 + 执行阶段
+
+- **翻译阶段**：`trans_sret()` 生成 `gen_helper_sret(cpu_pc, cpu_env, cpu_pc)`，并 `exit_tb(ctx)` 结束当前 TB。
+- **执行阶段**：`helper_sret()`：
+  1. 从 `env->sepc` 取 `retpc`；
+  2. 从 `mstatus.SPP` 取 `prev_priv`；
+  3. 把 `SPIE` 恢复到 `SIE`，清零 `SPIE`，把 `SPP` 置为 `PRV_U`；
+  4. 调用 `riscv_cpu_set_mode(env, prev_priv)` 切回 U；
+  5. 返回 `retpc`，由 TCG 写回 `cpu_pc`，guest 从 `0x800092` 继续执行。
+
+#### 8. TCG Translation 的理解及与 Lab 2 的联系
+
+QEMU 不是逐条解释 guest 指令，而是把一段 guest 指令翻译成宿主代码（Translation Block，TB），再执行 TB。因此：
+
+- `trans_ecall`、`trans_sret` 只在 TB 第一次生成时运行，属于**翻译阶段**；
+- `helper_raise_exception`、`helper_sret` 在 TB 执行时被调用，属于**执行阶段**；
+- `trans_ecall`/`trans_sret` 都会 `exit_tb(ctx)` 禁止基本块链接，因为 `ecall`/`sret` 会改变控制流和特权级；
+- TB 缓存后，再次执行同一位置的 `ecall`/`sret` 不会重新进入 `trans_*`，只会进入运行期 helper。这也是为什么断点打在 `riscv_cpu_do_interrupt` 和 `helper_sret` 上最稳定。
+
+Lab 2 的双重 GDB 页表调试同样建立在 TCG 和 SoftMMU 之上：TCG 把 load/store 翻译成 helper 调用，真正的地址翻译在 `get_physical_address()`、`riscv_cpu_tlb_fill()` 等执行路径中完成；本次 `ecall/sret` 改变 `env->priv` 后，SoftMMU 的 `mmu_idx` 和 `PTE_U` 权限检查结果也会变化，所以必须在特权级切换处结束当前 TB，避免后续指令沿用切换前的上下文。
+
+#### 9. 调试中遇到的问题与解决
+
+1. **系统 QEMU 不带调试符号**
+   本地先确认 `/home/oslab/qemu-debug/qemu-4.1.1/riscv64-softmmu/qemu-system-riscv64` 带 `debug_info`；不修改 Makefile，直接用 `make debug QEMU=...` 覆盖路径，避免影响 `make grade` 的正常 QEMU。
+
+2. **终端 2 附加到了错误的 QEMU 进程**
+   一开始终端 2 的断点没有命中，是因为 `pgrep` 可能抓到旧 QEMU 或系统 QEMU。后来用完整路径 `pgrep -af '/home/oslab/qemu-debug/.*qemu-system-riscv64'` 取 PID，并用 `readlink -f /proc/<pid>/exe` 确认调试版路径，断点才正常命中。
+
+3. **用户符号表未加载**
+   `make gdb` 只加载内核 `bin/kernel` 的符号，`user/libs/syscall.c` 断点无法解析；执行 `add-symbol-file obj/__user_exit.out` 后才把用户 ELF 的符号加载到 `0x800020` 基址。
+
+4. **宿主 GDB 里查 `a0` 报 `Invalid register`**
+   宿主 GDB 调试的是 x86 的 QEMU，`a0` 是 guest RISC-V 寄存器；guest 寄存器必须在终端 3 的 `riscv64-unknown-elf-gdb` 中查看。
+
+5. **`ecall` 断点被 OpenSBI 的 ecall 干扰**
+   QEMU 对所有 `ecall` 统一先生成异常号 8，直到 `riscv_cpu_do_interrupt` 才按 `env->priv` 区分。因此终端 2 使用 `b cpu_helper.c:544 if env->priv == 0`，只拦截 U 态系统调用，避免启动阶段的 S 态/OpenSBI `ecall` 不断命中。
+
+6. **`sret` 断点第一次命中可能不是系统调用返回**
+   `sret` 也用于 `kernel_execve` 第一次进入用户态；先让用户程序跑起来，再在 `b kern/trap/trapentry.S:134` 处观察系统调用返回路径，避免把首次进入用户态误认为 syscall 返回。
+
+---
+
 ## 五、测试与验证
 
 ### 环境与编译运行方式
