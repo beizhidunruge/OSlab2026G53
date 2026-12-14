@@ -88,6 +88,71 @@ size_t nr_free_pages(void)
 }
 
 //lab2 请补充你在lab2中的代码
+static void page_init(void) {
+    extern char end[];
+    const uint64_t mem_base = get_memory_base();
+    const uint64_t mem_size = get_memory_size();
+
+    /* nbase and the boot page table describe QEMU virt's fixed DRAM base. */
+    if (mem_base != DRAM_BASE || mem_size == 0 ||
+        mem_size > (uint64_t)-1 - mem_base) {
+        panic("page_init: invalid DTB memory range");
+    }
+    const uint64_t mem_end = mem_base + mem_size;
+    va_pa_offset = PHYSICAL_MEMORY_OFFSET;
+    // uintptr_t maxpa = mem_end < PHYSICAL_MEMORY_END ?
+                    //   mem_end : PHYSICAL_MEMORY_END;
+    uintptr_t maxpa = mem_end;
+    const uintptr_t mapped_end = KERNTOP - va_pa_offset;
+    if (maxpa > mapped_end) {
+        maxpa = mapped_end;
+    }
+    maxpa = ROUNDDOWN(maxpa, PGSIZE);
+    // if (maxpa <= KERNEL_BEGIN_PADDR || (uintptr_t)end < KERNBASE ||
+    if (maxpa <= KERNBASE - va_pa_offset || (uintptr_t)end < KERNBASE ||
+        (uintptr_t)end >= KERNTOP) {
+        panic("page_init: RAM does not contain the kernel");
+    }
+
+    npage = PPN(maxpa);  /* absolute physical-page-number upper bound */
+    const size_t count = npage - nbase;
+    const uintptr_t pages_va = ROUNDUP((uintptr_t)end, PGSIZE);
+    const uintptr_t pages_pa = PADDR(pages_va);
+    /* Subtraction/division checks avoid overflowing an array-end calculation. */
+    if (pages_pa > maxpa || count > (maxpa - pages_pa) / sizeof(struct Page)) {
+        panic("page_init: RAM too small for Page descriptors");
+    }
+    const size_t descriptor_bytes = count * sizeof(struct Page);
+    const uintptr_t freemem = ROUNDUP(pages_pa + descriptor_bytes, PGSIZE);
+    pages = (struct Page *)pages_va;
+
+    for (size_t i = 0; i < count; ++i) {
+        struct Page *p = &pages[i];
+        p->flags = 0;
+        SetPageReserved(p);
+        set_page_ref(p, 0);
+        p->property = 0;
+        list_init(&p->page_link);
+    }
+
+    cprintf("physical memory map (DTB): [0x%016lx, 0x%016lx)\n",
+            mem_base, mem_end);
+    cprintf("managed memory: [0x%016lx, 0x%016lx), npage=0x%lx\n",
+            mem_base, maxpa, npage);
+    cprintf("Page descriptors: VA=0x%016lx, PA=0x%016lx, count=%lu, bytes=%lu\n",
+            pages_va, pages_pa, count, descriptor_bytes);
+    cprintf("free memory: [0x%016lx, 0x%016lx), pages=%lu\n",
+            freemem, maxpa, freemem < maxpa ? (maxpa - freemem) / PGSIZE : 0);
+    /* Never pass an empty range to a manager (First-Fit asserts n > 0). */
+    if (freemem < maxpa) {
+        init_memmap(pa2page(freemem), (maxpa - freemem) / PGSIZE);
+    }
+}
+
+static void enable_paging(void)
+{
+    write_csr(satp, 0x8000000000000000 | (boot_pgdir_pa >> RISCV_PGSHIFT));
+}
 
 // boot_map_segment - setup&enable the paging mechanism
 // parameters
@@ -223,17 +288,15 @@ struct Page *get_page(pde_t *pgdir, uintptr_t la, pte_t **ptep_store)
 static inline void page_remove_pte(pde_t *pgdir, uintptr_t la, pte_t *ptep)
 {
     if (*ptep & PTE_V)
-    { //(1) check if this page table entry is
-        struct Page *page =
-            pte2page(*ptep); //(2) find corresponding page to pte
-        page_ref_dec(page);  //(3) decrease page reference
-        if (page_ref(page) ==
-            0)
-        { //(4) and free this page when page reference reachs 0
+    {
+        struct Page *page = pte2page(*ptep);
+        page_ref_dec(page);
+        if (page_ref(page) == 0)
+        {
             free_page(page);
         }
-        *ptep = 0;                 //(5) clear second page table entry
-        tlb_invalidate(pgdir, la); //(6) flush tlb
+        *ptep = 0;
+        tlb_invalidate(pgdir, la);
     }
 }
 
@@ -319,10 +382,150 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
     } while (d1start != 0 && d1start < end);
 }
 
+
+//lab5 function3 2412604
+// copy_range - copy the mapped pages of [start, end) from one page directory to
+// another. Unmapped source pages stay unmapped, so lazily allocated ranges are
+// not materialized by fork.
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
+{
+    assert(start % PGSIZE == 0 && end % PGSIZE == 0);
+    assert(USER_ACCESS(start, end));
+
+    while (start != 0 && start < end)
+    {
+        pte_t *ptep = get_pte(from, start, 0);
+        if (ptep == NULL)
+        {
+            // No page table exists for this whole PTSIZE-aligned chunk.
+            start = ROUNDDOWN(start + PTSIZE, PTSIZE);
+            continue;
+        }
+        if (*ptep & PTE_V)
+        {
+            struct Page *page = pte2page(*ptep);
+            if (share)
+            {
+                // Preserve architectural user permissions and any existing PTE_COW bit.
+                uint32_t perm = *ptep & (PTE_USER | PTE_COW);
+                // Only originally writable pages transition from RW to read-only COW.
+                bool write = (perm & PTE_W) != 0;
+                if (write)
+                {
+                    perm = (perm & ~PTE_W) | PTE_COW;
+                }
+
+                // Map the shared physical page into child first; page_insert bumps ref.
+                int ret = page_insert(to, page, start, perm);
+                if (ret != 0)
+                {
+                    return ret;
+                }
+
+                // Downgrade parent mapping to read-only COW only after child insert succeeds.
+                if (write)
+                {
+                    *ptep = (*ptep & ~PTE_W) | PTE_COW;
+                    tlb_invalidate(from, start);
+                }
+            }
+            else
+            {
+                struct Page *npage = alloc_page();
+                if (npage == NULL)
+                {
+                    return -E_NO_MEM;
+                }
+                memcpy(page2kva(npage), page2kva(page), PGSIZE);
+                // Preserve source user permissions; if source was COW-readonly,
+                // the private copy should have write permission restored.
+                uint32_t perm = *ptep & PTE_USER;
+                if (*ptep & PTE_COW)
+                {
+                    perm |= PTE_W;
+                }
+                int ret = page_insert(to, npage, start, perm);
+                if (ret != 0)
+                {
+                    // page_insert took no reference on failure; drop the new page.
+                    free_page(npage);
+                    return ret;
+                }
+            }
+        }
+        start += PGSIZE;
+    }
+    return 0;
+}
+
+
 //lab4 请补充你在lab4中的代码
+//LAB4 function1 2412604
+// page_insert - map la to page with permissions perm, replacing any existing
+// mapping. Returns 0 on success, -E_NO_MEM if a middle-level table cannot be
+// allocated (in which case the original page tables are left untouched).
+int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm)
+{
+    // Record whether the first-level table already exists, so that a page
+    // table page newly attached by get_pte() can be reclaimed on failure.
+    pde_t *pdep1 = &pgdir[PDX1(la)];
+    pde_t pde1_old = *pdep1;
 
-//lab5 请补充你在lab5中的代码
+    pte_t *ptep = get_pte(pgdir, la, 1);
+    if (ptep == NULL)
+    {
+        // Restore the entry exactly as it was if get_pte() attached a new
+        // first-level table page before failing to allocate the next level.
+        if (!(pde1_old & PTE_V) && (*pdep1 & PTE_V))
+        {
+            struct Page *pt = pde2page(*pdep1);
+            *pdep1 = pde1_old;
+            free_page(pt);
+        }
+        return -E_NO_MEM;
+    }
 
+    if (*ptep & PTE_V)
+    {
+        struct Page *old = pte2page(*ptep);
+        // Re-inserting the same page only updates permissions.
+        if (old != page)
+        {
+            page_ref_inc(page);
+            if (page_ref_dec(old) == 0)
+            {
+                free_page(old);
+            }
+        }
+    }
+    else
+    {
+        page_ref_inc(page);
+    }
+    *ptep = pte_create(page2ppn(page), perm);
+    tlb_invalidate(pgdir, la);
+    return 0;
+}
+
+// page_remove - undo the mapping at la, dropping the page reference and
+// releasing the physical page when it is no longer mapped anywhere.
+void page_remove(pde_t *pgdir, uintptr_t la)
+{
+    // Never create middle-level tables for an address that may not be mapped.
+    pte_t *ptep = get_pte(pgdir, la, 0);
+    if (ptep == NULL || !(*ptep & PTE_V))
+    {
+        return;
+    }
+
+    struct Page *page = pte2page(*ptep);
+    *ptep = 0;
+    if (page_ref_dec(page) == 0)
+    {
+        free_page(page);
+    }
+    tlb_invalidate(pgdir, la);
+}
 
 
 // invalidate a TLB entry, but only if the page tables being
@@ -521,4 +724,53 @@ static int get_pgtable_items(size_t left, size_t right, size_t start,
         return perm;
     }
     return 0;
+}
+
+//lab5 function1 2412591 support for sys_pgdir
+// print_pgdir - print the boot page directory and its page tables.
+// The riscv64 port has no x86-style self-mapped VPT/VPD, so walk the Sv39
+// tables directly and group adjacent entries with the same permission.
+void print_pgdir(void)
+{
+    cprintf("-------------------- BEGIN --------------------\n");
+
+    size_t left, right = 0;
+    int perm;
+    while ((perm = get_pgtable_items(0, NPDEENTRY, right, boot_pgdir_va,
+                                     &left, &right)) != 0)
+    {
+        cprintf("PDE(%03x) %016lx-%016lx %016lx %s\n",
+                (unsigned)(right - left), (uintptr_t)left * PDSIZE,
+                (uintptr_t)right * PDSIZE,
+                (uintptr_t)(right - left) * PDSIZE, perm2str(perm));
+
+        for (size_t i = left; i < right; i++)
+        {
+            if (!(boot_pgdir_va[i] & PTE_V))
+            {
+                continue;
+            }
+            // Sv39 允许一级页表项直接作为 1GB 大页叶子，这种表项不是页表指针。
+            if (boot_pgdir_va[i] & (PTE_R | PTE_W | PTE_X))
+            {
+                cprintf("  |-- PTE(001) %016lx-%016lx %016lx %s (1G leaf)\n",
+                        (uintptr_t)i * PDSIZE,
+                        (uintptr_t)(i + 1) * PDSIZE, (uintptr_t)PDSIZE,
+                        perm2str(boot_pgdir_va[i] & PTE_USER));
+                continue;
+            }
+            pte_t *pt = (pte_t *)page2kva(pde2page(boot_pgdir_va[i]));
+            size_t l, r = 0;
+            int pperm;
+            while ((pperm = get_pgtable_items(0, NPTEENTRY, r, pt, &l, &r)) != 0)
+            {
+                cprintf("  |-- PTE(%03x) %016lx-%016lx %016lx %s\n",
+                        (unsigned)(r - l), (uintptr_t)l * PGSIZE,
+                        (uintptr_t)r * PGSIZE,
+                        (uintptr_t)(r - l) * PGSIZE, perm2str(pperm));
+            }
+        }
+    }
+
+    cprintf("--------------------- END ---------------------\n");
 }
