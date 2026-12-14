@@ -202,7 +202,37 @@ out:
     return ret;
 }
 
-//lab5  请补充你在lab5中的代码
+//lab5 function3 2412604
+// dup_mmap - duplicate from's vma list and page mappings into to
+int
+dup_mmap(struct mm_struct *to, struct mm_struct *from)
+{
+    assert(to != NULL && from != NULL);
+
+    list_entry_t *list = &(from->mmap_list), *le = list;
+    while ((le = list_next(le)) != list)
+    {
+        struct vma_struct *vma = le2vma(le, list_link);
+        struct vma_struct *new_vma = vma_create(vma->vm_start, vma->vm_end, vma->vm_flags);
+        if (new_vma == NULL)
+        {
+            return -E_NO_MEM;
+        }
+        // insert_vma_struct sets vm_mm and keeps to's list sorted, so the
+        // duplicated areas match the source order and permissions.
+        insert_vma_struct(to, new_vma);
+
+        // Share mapped pages with COW (share = 1). The vma is already linked
+        // into 'to', so any mappings installed before a failure here are
+        // reclaimed cleanly by the caller's exit_mmap().
+        int ret = copy_range(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end, 1);
+        if (ret != 0)
+        {
+            return ret;
+        }
+    }
+    return 0;
+}
 
 void exit_mmap(struct mm_struct *mm)
 {
@@ -358,4 +388,91 @@ bool user_mem_check(struct mm_struct *mm, uintptr_t addr, size_t len, bool write
         return 1;
     }
     return KERN_ACCESS(addr, addr + len);
+}
+
+
+//lab5 challenge1 2412604
+// do_pgfault - handle COW store page fault
+int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
+{
+    int ret = -E_FAULT;
+    uintptr_t la;
+    struct vma_struct *vma;
+    pte_t *ptep;
+    pte_t old_pte;
+    struct Page *page, *npage;
+    int ref;
+    uint32_t perm;
+
+    // Only handle valid user Store Page Fault.
+    if (mm == NULL || mm->pgdir == NULL || error_code != CAUSE_STORE_PAGE_FAULT ||
+        addr < USERBASE || addr >= USERTOP) return -E_FAULT;
+
+    // Find the page containing the faulting address.
+    la = ROUNDDOWN(addr, PGSIZE);
+    lock_mm(mm);
+    // Check whether the address belongs to a writable VMA.
+    vma = find_vma(mm, addr);
+    if (vma == NULL || !(vma->vm_flags & VM_WRITE)) goto out;
+
+    // The page must already exist and be a user mapping.
+    ptep = get_pte(mm->pgdir, la, 0);
+    if (ptep == NULL || !(*ptep & PTE_V) || !(*ptep & PTE_U)) goto out;
+    if ((*ptep & PTE_W) && !(*ptep & PTE_COW))
+    {
+        // Another thread sharing this mm (e.g. CLONE_VM) already resolved COW.
+        tlb_invalidate(mm->pgdir, la);
+        ret = 0;
+        goto out;
+    }
+    if (!(*ptep & PTE_COW) || (*ptep & PTE_W)) goto out;
+
+    old_pte = *ptep;
+    page = pte2page(old_pte);
+    // Check how many mappings refer to this physical page.
+    ref = page_ref(page);
+    if (ref <= 0) goto out;
+#ifdef COW_DEBUG
+    cprintf("[COW] fault: va=0x%lx, ref=%d, old_pa=0x%lx\n", (unsigned long)la, ref, (unsigned long)page2pa(page));
+#endif
+    if (ref == 1)
+    {
+        // The page is already exclusively owned.
+        // Restore write permission without copying.
+#ifdef COW_DEBUG
+        cprintf("[COW] exclusive page, restore write permission\n");
+#endif
+        *ptep = (old_pte | PTE_W) & ~PTE_COW;
+        tlb_invalidate(mm->pgdir, la);
+        ret = 0;
+        goto out;
+    }
+
+    // The page is still shared. Allocate a private copy.
+    npage = alloc_page();
+    if (npage == NULL)
+    {
+        ret = -E_NO_MEM;
+        goto out;
+    }
+    memcpy(page2kva(npage), page2kva(page), PGSIZE);
+    // Preserve the original user permissions and restore write access.
+    // PTE_COW is not included in PTE_USER.
+    perm = (old_pte & PTE_USER) | PTE_W;
+    perm &= ~PTE_COW;
+    // Replace the old mapping with the new private page.
+    ret = page_insert(mm->pgdir, npage, la, perm);
+    if (ret != 0)
+    {
+        free_page(npage);
+        goto out;
+    }
+#ifdef COW_DEBUG
+    cprintf("[COW] copied: old_pa=0x%lx, new_pa=0x%lx\n", (unsigned long)page2pa(page), (unsigned long)page2pa(npage));
+#endif
+    ret = 0;
+
+out:
+    unlock_mm(mm);
+    return ret;
 }
