@@ -86,3 +86,8 @@ sys_lab6_set_priority(uint64_t priority)
 {
     syscall(SYS_lab6_set_priority, priority);
 }
+
+int
+sys_lab6_set_burst(int64_t pid, uint64_t burst) {
+    return syscall(SYS_lab6_set_burst, pid, burst);
+}

@@ -1,4 +1,6 @@
 PROJ	:= lab6
+# Scheduler class selected at build time: stride (default), rr, fifo, hrrn
+SCHED	?= stride
 EMPTY	:=
 SPACE	:= $(EMPTY) $(EMPTY)
 SLASH	:= /
@@ -37,6 +39,7 @@ CFLAGS  := -mcmodel=medany -O2 -std=gnu99 -Wno-unused
 CFLAGS	+= -fno-builtin -Wall -nostdinc $(DEFS)
 CFLAGS	+= -fno-stack-protector -ffunction-sections -fdata-sections
 CFLAGS	+= -g
+CFLAGS	+= -DLAB6_SCHED=$(SCHED)
 CTYPE	:= c S
 
 LD      := $(GCCPREFIX)ld

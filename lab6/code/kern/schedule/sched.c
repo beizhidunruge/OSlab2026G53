@@ -3,8 +3,15 @@
 #include <proc.h>
 #include <sched.h>
 #include <stdio.h>
+#include <string.h>
 #include <assert.h>
 #include <default_sched.h>
+
+#ifndef LAB6_SCHED
+#define LAB6_SCHED stride
+#endif
+#define LAB6_SCHED_STR_HELPER(x) #x
+#define LAB6_SCHED_STR(x) LAB6_SCHED_STR_HELPER(x)
 
 // the list of timer
 static list_entry_t timer_list;
@@ -52,7 +59,18 @@ void sched_init(void)
 {
     list_init(&timer_list);
 
-    sched_class = &stride_sched_class;
+    const char *sched_name = LAB6_SCHED_STR(LAB6_SCHED);
+    if (strcmp(sched_name, "fifo") == 0) {
+        sched_class = &fifo_sched_class;
+    } else if (strcmp(sched_name, "hrrn") == 0) {
+        sched_class = &hrrn_sched_class;
+    } else if (strcmp(sched_name, "rr") == 0) {
+        sched_class = &default_sched_class;
+    } else if (strcmp(sched_name, "stride") == 0) {
+        sched_class = &stride_sched_class;
+    } else {
+        panic("unknown scheduler class: %s\n", sched_name);
+    }
 
     rq = &__rq;
     rq->max_time_slice = MAX_TIME_SLICE;
