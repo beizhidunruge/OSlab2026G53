@@ -206,7 +206,7 @@ void schedule(void);                          // 改为基于 sched_class 框架
   - `proc->time_slice = 0`；
   - `proc->lab6_run_pool` 通过 `skew_heap_init()` 初始化为空斜堆节点（`left`、`right`、`parent` 均为 `NULL`）；
   - `proc->lab6_stride = 0`；
-  - `proc->lab6_priority = 0`，表示尚未通过 `lab6_set_priority()` 显式设置优先级；后续 Stride 调度在计算步长时必须把零优先级按默认优先级 1 处理。
+  - `proc->lab6_priority = 1`，为尚未通过 `lab6_set_priority()` 显式设置优先级的进程提供正的默认权重；`lab6_set_priority()` 仍会把传入的 0 归一化为 1。后续 Stride 调度在计算步长时仍应处理零优先级、避免除零（具体策略由 Stride 调度类负责）。
 - 返回的 PCB 尚未被加入任何运行队列，`proc_num`、`current` 和进程关系链等全局状态不因本函数而改变。
 
 **Case 1**：`kmalloc()` 返回 `NULL` 时，直接返回 `NULL`，不得调用 `schedule()`、`wakeup_proc()` 或其他可能访问未初始化 PCB 的函数。
