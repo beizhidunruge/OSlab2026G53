@@ -65,6 +65,8 @@ struct proc_struct
     skew_heap_entry_t lab6_run_pool;        // For lab6 only: the entry in the run pool
     uint32_t lab6_stride;                   // For lab6 only: the current stride of the process
     uint32_t lab6_priority;                 // For lab6 only: the priority of process, set by lab6_set_priority(uint32_t)
+    uint32_t burst_time;                    // For Challenge 1 (HRRN): expected CPU burst in ticks
+    size_t enqueue_time;                    // For Challenge 1 (HRRN): tick when last enqueued
 };
 
 #define PF_EXITING 0x00000001 // getting shutdown
@@ -87,6 +89,8 @@ void cpu_idle(void) __attribute__((noreturn));
 
 // For lab6, set the process's priority (bigger value will get more CPU time)
 void lab6_set_priority(uint32_t priority);
+// For Challenge 1: set the expected CPU burst of another process (used by HRRN)
+int lab6_set_burst(int pid, uint32_t burst);
 
 struct proc_struct *find_proc(int pid);
 int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf);

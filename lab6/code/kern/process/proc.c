@@ -237,6 +237,8 @@ alloc_proc(void)
         skew_heap_init(&(proc->lab6_run_pool));
         proc->lab6_stride = 0;
         proc->lab6_priority = 1;
+        proc->burst_time = 0;
+        proc->enqueue_time = 0;
     }
     return proc;
 }
@@ -1425,4 +1427,18 @@ void lab6_set_priority(uint32_t priority)
         current->lab6_priority = 1;
     else
         current->lab6_priority = priority;
+}
+
+int
+lab6_set_burst(int pid, uint32_t burst)
+{
+    if (pid <= 0) {
+        return -E_INVAL;
+    }
+    struct proc_struct *proc = find_proc(pid);
+    if (proc == NULL || proc == idleproc || proc->state == PROC_ZOMBIE) {
+        return -E_INVAL;
+    }
+    proc->burst_time = burst;
+    return 0;
 }
