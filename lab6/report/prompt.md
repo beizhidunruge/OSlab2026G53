@@ -307,3 +307,253 @@ void schedule(void);                          // 改为基于 sched_class 框架
   4. `schedule()` 中当前进程何时入队、下一进程何时出队、何时回退到 `idleproc`；
   5. `proc_run()` 和 `switch_to()` 如何完成实际的上下文切换。
 ````
+
+---
+
+## 功能模块三：Stride Scheduling 调度算法
+
+**负责人：** 2412604-刘泽民
+
+`````markdown
+[PROMPT]
+
+**任务**：完成 ucore 的 Stride Scheduling 调度算法模块，使其接入统一调度框架并替换缺省调度算法。具体涉及两个文件：
+
+1. 修改 `kern/schedule/default_sched_stride.c`，在标有 `//lab6 function3 YOUR CODE` 的位置实现基于优先队列（斜堆）的 Stride 调度模块，并定义调度类 `stride_sched_class`，向通用调度框架提供运行队列初始化、可运行进程入队与出队、选择下一进程以及时钟节拍处理五项操作。
+2. 修改 `kern/schedule/sched.c` 中的 `sched_init()` 函数，将当前调度类从 `&default_sched_class` 切换为 `&stride_sched_class`。
+
+**操作要求**：你必须在项目中修改实际文件，而不是仅展示代码。保留两个文件中的现有代码，特别是保留 `kern/schedule/default_sched_stride.c` 原有的 `#include` 语句和 `//lab6 function3 YOUR CODE` 注释标记并在其下方补全完整实现；对 `kern/schedule/sched.c` 仅修改 `sched_init()` 中绑定 `sched_class` 的一行，不要修改 `sched.c` 的其他函数或项目中其他文件。
+
+**输出要求**：直接进行文件操作，严格依据下面 `[RELY]`、`[GUARANTEE]`、`[SPECIFICATION]` 中提供的信息并以工程真实代码为准，不要引入无关功能。
+
+[RELY]
+// 宏定义（kern/schedule/sched.h、kern/process/proc.h、libs/defs.h）
+#define MAX_TIME_SLICE 5
+#define NULL ((void *)0)
+#define le2proc(le, member) \
+    to_struct((le), struct proc_struct, member)
+
+// 调度类与运行队列结构（kern/schedule/sched.h、kern/schedule/default_sched.h）
+struct sched_class
+{
+    const char *name;
+    void (*init)(struct run_queue *rq);
+    void (*enqueue)(struct run_queue *rq, struct proc_struct *proc);
+    void (*dequeue)(struct run_queue *rq, struct proc_struct *proc);
+    struct proc_struct *(*pick_next)(struct run_queue *rq);
+    void (*proc_tick)(struct run_queue *rq, struct proc_struct *proc);
+};
+
+struct run_queue
+{
+    list_entry_t run_list;
+    unsigned int proc_num;
+    int max_time_slice;
+    // Stride 调度算法中的优先队列头元素指针，队列为空时指向 NULL
+    skew_heap_entry_t *lab6_run_pool;
+};
+
+extern struct sched_class stride_sched_class;
+
+// 进程控制块中与调度相关的字段（kern/process/proc.h）
+struct proc_struct
+{
+    // ...
+    volatile bool need_resched;      // 重新调度标记
+    struct run_queue *rq;            // 所属运行队列指针
+    list_entry_t run_link;           // 运行队列链表节点
+    int time_slice;                  // 剩余时间片
+    skew_heap_entry_t lab6_run_pool; // 该进程在优先队列中对应的斜堆节点
+    uint32_t lab6_stride;            // 该进程当前的 stride 值（无符号 32 位整数）
+    uint32_t lab6_priority;          // 该进程的优先级（数值越大获得 CPU 时间越多）
+};
+
+// 优先队列（斜堆）接口（libs/skew_heap.h）
+typedef struct skew_heap_entry skew_heap_entry_t;
+typedef int (*compare_f)(void *a, void *b);
+
+static inline void skew_heap_init(skew_heap_entry_t *a);
+static inline skew_heap_entry_t *skew_heap_insert(
+    skew_heap_entry_t *a, skew_heap_entry_t *b, compare_f comp);
+static inline skew_heap_entry_t *skew_heap_remove(
+    skew_heap_entry_t *a, skew_heap_entry_t *b, compare_f comp);
+// 关键语义：libs/skew_heap.h 的 skew_heap_merge 内部严格使用 `comp(a, b) == -1`
+// 来判定节点 a 排在节点 b 之前（而非 `< 0`）。
+
+// 其他可用接口（libs/list.h、kern/debug/assert.h、libs/defs.h）
+static inline void list_init(list_entry_t *elm);
+#define assert(x) ...
+typedef int int32_t;
+typedef unsigned int uint32_t;
+
+[GUARANTEE]
+在 `kern/schedule/default_sched_stride.c` 中必须实现的主要接口：
+
+```c
+static int proc_stride_comp_f(void *a, void *b);
+static void stride_init(struct run_queue *rq);
+static void stride_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void stride_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *stride_pick_next(struct run_queue *rq);
+static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+
+struct sched_class stride_sched_class;
+```
+
+在 `kern/schedule/sched.c` 中必须完成的修改：
+
+- `sched_init()`：将 `sched_class` 指向 `&stride_sched_class`。
+
+你可以根据需要在 `kern/schedule/default_sched_stride.c` 中添加：
+
+- 内部使用的宏定义（如 `BIG_STRIDE`）
+- 辅助函数（必须设为 `static`）
+- 模块内部的静态变量
+
+[SPECIFICATION]
+
+## 全局常数 BIG_STRIDE 约束
+
+**Requirements**:
+
+- 在 `kern/schedule/default_sched_stride.c` 中定义大常数 `BIG_STRIDE` 用于计算进程步长 `pass = BIG_STRIDE / lab6_priority`。
+- 由于 `lab6_stride` 为无符号 32 位整数，且任意时刻运行队列中最大与最小 stride 之差满足 `STRIDE_MAX - STRIDE_MIN <= PASS_MAX <= BIG_STRIDE`，为保证二者差值转换为带符号 32 位整数（`int32_t`）后符号与理论大小关系一致，`BIG_STRIDE` 取值不得超过 32 位有符号整数最大值 `0x7FFFFFFF`；应定义为 `0x7FFFFFFF` 以兼顾溢出比较正确性与整数除法精度。
+
+## proc_stride_comp_f
+
+**Pre-Condition**:
+
+- `a` 与 `b` 均为有效的指向 `struct proc_struct` 内部 `lab6_run_pool` 成员的指针。
+- 任意两个参与比较的进程满足其理论 stride 之差不超过 `BIG_STRIDE`。
+
+**Post-Condition**:
+
+- 不修改任何进程或运行队列状态；通过 `le2proc` 取得 `a`、`b` 对应的进程控制块，在正确处理无符号 32 位整数溢出的前提下比较二者的 `lab6_stride`，返回严格属于 `{-1, 0, 1}` 的比较结果。
+
+  **Case 1**:
+
+  - 将两个进程的 `lab6_stride` 之差以带符号 32 位整数（`int32_t`）解释后大于 `0` 时，表示 `a` 对应进程的理论 stride 大于 `b` 对应进程，函数必须返回 `1`。
+
+  **Case 2**:
+
+  - 差值等于 `0` 时，表示两个进程的 stride 相等，函数必须返回 `0`。
+
+  **Case 3**:
+
+  - 差值小于 `0` 时，表示 `a` 对应进程的理论 stride 小于 `b` 对应进程，函数必须严格返回 `-1`。
+
+**Requirements**:
+
+- 严禁直接返回差值本身，必须严格规范化为 `1`、`0`、`-1`，以满足 `skew_heap_merge` 中 `comp(a, b) == -1` 的比较约定。
+
+## stride_init
+
+**Pre-Condition**:
+
+- `rq` 为非空运行队列指针，其 `max_time_slice` 已由调度框架配置。
+
+**Post-Condition**:
+
+- 运行队列被初始化为空状态：`rq->run_list` 完成链表初始化，`rq->lab6_run_pool` 置为 `NULL`，`rq->proc_num` 置为 `0`。
+
+## stride_enqueue
+
+**Pre-Condition**:
+
+- `rq` 与 `proc` 均非空，且 `proc` 当前不在该运行队列的斜堆中。
+
+**Post-Condition**:
+
+- `proc->lab6_run_pool` 按 `proc_stride_comp_f` 顺序插入到以 `rq->lab6_run_pool` 为头元素的斜堆中，且 `rq->lab6_run_pool` 更新为插入后的新堆头。
+
+- `proc->rq` 指向 `rq`，`rq->proc_num` 增加 `1`，`lab6_run_pool`、`rq` 与 `proc_num` 状态保持一致。
+
+- `proc->time_slice` 按运行队列的 `rq->max_time_slice` 完成调整（剩余时间片无效或超过上限时重置为 `rq->max_time_slice`，否则保持原值）。
+
+  **Case 1**:
+
+  - 当 `proc->time_slice <= 0` 或 `proc->time_slice > rq->max_time_slice` 时，将 `proc->time_slice` 重置为 `rq->max_time_slice`。
+
+  **Case 2**:
+
+  - 当 `0 < proc->time_slice <= rq->max_time_slice` 时，保留 `proc->time_slice` 原值不变。
+
+**Requirements**:
+
+- 不得重置或修改 `proc->lab6_stride`，必须保留进程已累积的 stride 值（新建进程的初始 stride 已由进程初始化阶段设置）。
+- 采用斜堆组织运行队列时，不得对 `proc->run_link` 执行链表操作或 `list_empty` 断言。
+
+## stride_dequeue
+
+**Pre-Condition**:
+
+- `rq` 与 `proc` 均非空，`proc` 属于当前运行队列（`proc->rq == rq`）且 `rq->proc_num > 0`。
+
+**Post-Condition**:
+
+- 通过断言校验 `proc->rq == rq` 与 `rq->proc_num > 0`。
+- 将 `proc->lab6_run_pool` 从以 `rq->lab6_run_pool` 为头元素的斜堆中移除，并更新 `rq->lab6_run_pool` 为移除后的新堆头（若队列变为为空，则 `rq->lab6_run_pool` 为 `NULL`）。
+- `rq->proc_num` 减少 `1`，`proc->rq` 置为 `NULL`，确保队列状态同步。
+
+**Requirements**:
+
+- 不得对 `proc->run_link` 执行链表删除或链表断言。
+
+## stride_pick_next
+
+**Pre-Condition**:
+
+- `rq` 为非空运行队列指针。
+
+**Post-Condition**:
+
+- 优先队列非空时返回当前 `lab6_stride` 最小的可运行进程，并按该进程优先级累加其 `lab6_stride`；优先队列为空时返回 `NULL`。
+
+  **Case 1**:
+
+  - 当运行队列为空（`rq->lab6_run_pool == NULL`）时，不做任何状态修改，直接返回 `NULL`。
+
+  **Case 2**:
+
+  - 当运行队列非空且选中的优先队列头元素对应进程 `p` 的 `p->lab6_priority == 0` 时，为避免除以零错误，步长 `pass` 取 `BIG_STRIDE`，令 `p->lab6_stride += BIG_STRIDE`，然后返回 `p`。
+
+  **Case 3**:
+
+  - 当运行队列非空且选中进程 `p` 的 `p->lab6_priority > 0` 时，计算步长 `pass = BIG_STRIDE / p->lab6_priority`，令 `p->lab6_stride += pass`，然后返回 `p`。
+
+**Requirements**:
+
+- `stride_pick_next` 仅负责选择下一进程并更新其 `lab6_stride`，不得将该进程从 `rq->lab6_run_pool` 中移除，也不得修改 `rq->proc_num`（出队操作由通用调度框架 `schedule()` 统一调用 `dequeue` 完成）。
+
+## stride_proc_tick
+
+**Pre-Condition**:
+
+- `rq` 与 `proc` 均非空，`proc` 为当前正在运行的进程，每次时钟中断通过调度框架触发本接口。
+
+**Post-Condition**:
+
+- 正确消耗当前进程的剩余时间片，并在时间片耗尽时设置重新调度标记。
+
+  **Case 1**:
+
+  - 当 `proc->time_slice > 0` 时，将 `proc->time_slice` 减 `1`；若递减后 `proc->time_slice == 0`，则将 `proc->need_resched` 置为 `1`；若递减后仍大于 `0`，则保持 `proc->need_resched` 原状不变。
+
+  **Case 2**:
+
+  - 当进入时 `proc->time_slice <= 0`（已耗尽或无效）时，直接将 `proc->need_resched` 置为 `1`。
+
+**Requirements**:
+
+- 正在运行的进程已被通用调度框架从运行队列出队，因此本函数不得修改运行队列，也不得对 `proc->rq` 做断言检查。
+
+## stride_sched_class
+
+**Pre-Condition**:
+
+- 上述六个静态函数已在 `kern/schedule/default_sched_stride.c` 中定义完成。
+
+**Post-Condition**:
+
+- 定义全局结构体变量 `struct sched_class stride_sched_class`（非 `static`，与 `default_sched.h` 的 `extern` 声明匹配），将调度类名称设为 `"stride_scheduler"`，并将 `init`、`enqueue`、`dequeue`、`pick_next`、`proc_tick` 五个函数指针分别绑定至 `stride_init`、`stride_enqueue`、`stride_dequeue`、`stride_pick_next`、`stride_proc_tick`。
+`````

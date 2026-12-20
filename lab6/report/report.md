@@ -1117,7 +1117,7 @@ struct sched_class stride_sched_class;
 **最终结果：**
 - ✅ `kern/schedule/default_sched_stride.c` 一次生成完成，单独编译 `obj/kern/schedule/default_sched_stride.o` 通过。
 - ✅ 逐函数核对 `proc_stride_comp_f`、`stride_init`、`stride_enqueue`、`stride_dequeue`、`stride_pick_next`、`stride_proc_tick` 与 `stride_sched_class`，均符合规格与指导书要求。
-- ✅ 合并模块一、模块二后，直接在主仓库运行 `user/priority.c` 输出 `sched result: 1 2 2 3 3`（各优先级进程累计执行次数大致符合优先级比例），`make grade` 获得 `60/60` 满分。
+- ✅ 合并模块一、模块二后，直接在主仓库运行 `user/priority.c` 输出 `sched result: 1 1 2 2 3`（各优先级进程累计执行次数大致符合优先级比例），`make grade` 获得 `60/60` 满分。
 
 **关键改进点总结：**
 1. 在 `[RELY]` 中显式写出了 `libs/skew_heap.h` 中 `comp(a, b) == -1` 的判断方式，提前避免了比较函数直接返回差值导致斜堆失序的问题。
@@ -1214,13 +1214,132 @@ int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf); // 子
    - 在 `kern/process/proc.c` 的 `do_fork()` 中设置 `proc->parent = current;` 后增加了一行 `proc->lab6_priority = current->lab6_priority;`。
    - 一方面这符合一般操作系统 `fork` 后子进程继承父进程优先级的常规语义；另一方面在用户态构造同时到达的多任务测试时，如果不继承优先级，第一个拿到 CPU 并调高自己优先级的子进程在 `yield()` 后会立刻再次被优先级调度器选中，导致其他刚 `fork` 出来的子进程还没来得及调用 `lab6_setpriority()` 就被压住。加上继承后，父进程可以在高准备优先级（100）下连续 `fork` 出所有子进程，各子进程各自降为目标优先级（1~10）并 `yield()` 一次，就能确保所有任务在同一时刻带着目标优先级进入就绪队列，对优先级、Stride、RR、FIFO 均适用，也不影响原有 `priority.c` 测试。
 
+##### 最终提示词
+
+以下是实现非抢占式静态优先级调度器及 4 个定量测试用例的核心提示词（按 Lab 6 原始框架风格整理）：
+
+`````markdown
+[PROMPT]
+**任务**：在 ucore Lab 6 代码库中实现非抢占式静态优先级调度算法，并设计 4 个独立自包含的用户态定量测试程序，代码风格与命名习惯与 Lab 6 最初未修改的框架保持一致：
+1. 新建 `kern/schedule/default_sched_priority_np.c`，实现非抢占式静态优先级调度类 `priority_np_sched_class`（`.name = "priority_np_scheduler"`）。
+2. 修改 `kern/schedule/default_sched.h`，增加 `extern struct sched_class priority_np_sched_class;`。
+3. 修改 `kern/schedule/sched.c` 的 `sched_init()`，增加 `#if defined(SCHED_PRIO_NP) / #elif defined(SCHED_RR) / #else` 宏切换，默认仍为 `&stride_sched_class`。
+4. 修改 `kern/process/proc.c` 的 `do_fork()`，在 `proc->parent = current;` 后增加 `proc->lab6_priority = current->lab6_priority;`。
+5. 新建 4 个自包含测试程序 `user/sched_prio_order.c`、`user/sched_mixed.c`、`user/sched_preempt_cmp.c`、`user/sched_starve.c`，仅引用原始 `<ulib.h>`/`<stdio.h>`/`<string.h>`/`<stdlib.h>`，不向 `user/libs/` 增加额外文件。
+
+[RELY]
+- `kern/schedule/sched.h`、`kern/schedule/default_sched.h`、`kern/process/proc.h`（`lab6_priority` 数值越大优先级越高）、`libs/list.h`、`kern/debug/assert.h`。
+- `user/libs/ulib.h`（`fork`/`exit`/`waitpid`/`yield`/`getpid`/`gettime_msec`/`lab6_setpriority`），`cprintf` 不支持 `%f`，小数用定点整数 `%u.%02u` 输出。
+
+[GUARANTEE]
+```c
+static void priority_np_init(struct run_queue *rq);
+static void priority_np_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void priority_np_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *priority_np_pick_next(struct run_queue *rq);
+static void priority_np_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+struct sched_class priority_np_sched_class;
+```
+
+[SPECIFICATION]
+- `priority_np_init`：初始化 `rq->run_list`，`rq->lab6_run_pool = NULL`，`rq->proc_num = 0`。
+- `priority_np_enqueue`：按 `lab6_priority` 降序插入 `rq->run_list`（只插在第一个严格更低优先级节点前，保证同优先级 FIFO）；维护 `proc->rq`、`rq->proc_num`、`proc->time_slice`；不设置 `current->need_resched = 1`。
+- `priority_np_dequeue`：断言 `!list_empty(&(proc->run_link)) && proc->rq == rq && rq->proc_num > 0`，摘链并更新计数和 `proc->rq = NULL`。
+- `priority_np_pick_next`：队列为空返回 `NULL`，否则返回队首进程，不执行出队。
+- `priority_np_proc_tick`：非抢占语义，时钟节拍到来时不置 `proc->need_resched = 1`。
+- 4 个测试程序均先标定 10ms 忙等循环数，通过退出码高低 16 位打包回传响应时间与完成时间，父进程统一打印 RT/WT/TT/WTT、ATT/AWT/ART/AWTT、吞吐量与完成顺序。
+`````
+
 ##### 实现迭代过程
 
 本部分借助 `oslab` 中的 Claude Code 完成了 3 轮迭代：
 
 - **第一次迭代（功能实现与初版验证）**：实现了非抢占式静态优先级调度器与 4 组定量测试程序，并在隔离副本中提前验证了排序顺序、非抢占特征、护航效应与低优先级饥饿现象。
-- **第二次迭代（按 Lab 6 原始框架风格对齐）**：初版将内核文件命名为 `sched_prio_np.c`，并在 `user/libs/` 下新增了测试专用头文件 `sched_bench.h`。为了和 Lab 6 最初未修改的框架习惯保持一致，第二轮把调度器文件重命名为 `kern/schedule/default_sched_priority_np.c`、内部函数统一命名为 `priority_np_*`，同时删除 `user/libs/sched_bench.h`，让 4 个测试文件各自独立自包含、仅引用 `<ulib.h>`/`<stdio.h>`/`<string.h>`/`<stdlib.h>`，与 `user/priority.c`、`user/matrix.c` 风格统一。
+- **第二次迭代**：初版将内核文件命名为 `sched_prio_np.c`，并在 `user/libs/` 下新增了测试专用头文件 `sched_bench.h`。为了和 Lab 6 最初未修改的框架习惯保持一致，第二轮把调度器文件重命名为 `kern/schedule/default_sched_priority_np.c`、内部函数统一命名为 `priority_np_*`，同时删除 `user/libs/sched_bench.h`，让 4 个测试文件各自独立自包含、仅引用 `<ulib.h>`/`<stdio.h>`/`<string.h>`/`<stdlib.h>`，与 `user/priority.c`、`user/matrix.c` 风格统一。
 - **第三次迭代（主仓库合入模块一、模块二后实测验证）**：在模块一（`alloc_proc`、`interrupt_handler`、`schedule()`）和模块二（`default_sched.c`）合并到主仓库后，直接在主仓库执行 `make grade` 获得 `60/60` 满分（验证 `do_fork()` 优先级继承及宏切换对原有测试无回归影响），并直接对主仓库中已有的 `PRIO_NP`、`Stride`、`RR` 三种调度器运行全部 4 组 QEMU 定量测试，结果全部无报错、无内存泄漏通过。
+
+---
+
+#### 算法二：抢占式静态优先级调度
+
+##### 模块功能描述
+
+**需要实现/修改的函数与文件：**
+
+```c
+// kern/schedule/default_sched_priority_p.c
+static void priority_p_init(struct run_queue *rq);
+static void priority_p_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void priority_p_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *priority_p_pick_next(struct run_queue *rq);
+static void priority_p_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+struct sched_class priority_p_sched_class;
+
+// kern/schedule/default_sched.h
+extern struct sched_class priority_p_sched_class;
+
+// kern/schedule/sched.c
+void sched_init(void); // 增加 #elif defined(SCHED_PRIO_P) 切换分支，默认仍为 Stride
+```
+
+**功能说明与核心函数实现思路：**
+
+在 `kern/schedule/default_sched_priority_p.c` 中实现抢占式静态优先级调度算法（`.name = "priority_p_scheduler"`），队列组织方式与算法一完全一致：使用 `rq->run_list` 维护按 `lab6_priority` 降序排列的双向链表，相同优先级严格保持 FIFO，从而使算法一与算法二的唯一变量集中在**是否允许高优先级进程抢占当前低优先级进程**。
+
+在 ucore 的 trap 返回路径（`kern/trap/trap.c` 的 `trap()`）中，只要返回用户态前检测到 `current->need_resched == 1`，内核就会调用 `schedule()` 完成进程切换。因此抢占式静态优先级调度器在两个位置触发抢占：
+
+1. **新进程入队即时抢占（`priority_p_enqueue`）**：
+   - 将 `proc->run_link` 按优先级降序插入 `rq->run_list` 并同步更新 `proc->rq`、`rq->proc_num` 与 `proc->time_slice` 后，判断：
+     ```c
+     if (current != NULL && proc != current && current != idleproc &&
+         proc->lab6_priority > current->lab6_priority)
+     {
+         current->need_resched = 1;
+     }
+     ```
+   - 当有更高优先级的进程通过 `wakeup_proc()` 进入就绪队列时，立即把当前低优先级进程的 `need_resched` 置为 1，系统调用或中断返回用户态时即可立刻抢占。加上 `proc != current` 是为了避免 `schedule()` 重新入队当前进程时误触发；加上 `current != NULL && current != idleproc` 用于保证早期初始化与空闲线程场景安全。
+2. **时钟节拍抢占检查（`priority_p_proc_tick`）**：
+   - 每次时钟中断到来时，如果 `rq->run_list` 非空，取出队首（当前就绪队列中优先级最高）进程 `head = le2proc(list_next(&(rq->run_list)), run_link)`；若 `head->lab6_priority > proc->lab6_priority`，则将 `proc->need_resched = 1`。
+   - 这一步用于覆盖“正在运行的进程主动通过 `lab6_set_priority()` 调低自身优先级（例如 `sched_preempt_cmp` 中 `L` 从 10 降回 1），而更高优先级进程已在队首等待”的情况，无需把调度器内部细节耦合进 `proc.c` 的 `lab6_set_priority()`。
+   - 若就绪队列为空或队首进程优先级不高于当前进程（`<=`），则不置 `need_resched`，保持纯抢占式静态优先级语义：只会被严格更高优先级的进程抢占，同优先级任务仍按 FIFO 顺序连续运行。
+3. **`priority_p_init` / `priority_p_dequeue` / `priority_p_pick_next`**：
+   - 与非抢占式版本保持一致：`init` 初始化空链表并清零状态，`dequeue` 断言 `proc->rq == rq && rq->proc_num > 0` 后摘链并置 `proc->rq = NULL`，`pick_next` 直接返回队首进程且不执行出队。
+
+##### 最终提示词
+
+以下是实现抢占式静态优先级调度器的完整提示词：
+
+`````markdown
+[PROMPT]
+**任务**：在 ucore Lab 6 代码库中实现抢占式静态优先级调度算法，保持代码风格、命名和习惯与 Lab 6 原始框架及 `kern/schedule/default_sched_priority_np.c` 完全一致：
+1. 新建 `kern/schedule/default_sched_priority_p.c`，实现 `priority_p_sched_class`（`.name = "priority_p_scheduler"`）。
+2. 修改 `kern/schedule/default_sched.h`，增加 `extern struct sched_class priority_p_sched_class;`。
+3. 修改 `kern/schedule/sched.c` 的 `sched_init()`，增加 `#elif defined(SCHED_PRIO_P)` 绑定 `&priority_p_sched_class`，默认仍为 `&stride_sched_class`。
+
+[RELY]
+- `kern/schedule/sched.h`、`kern/schedule/default_sched.h`、`kern/schedule/default_sched_priority_np.c`、`kern/process/proc.h`（`idleproc`/`initproc`/`current`、`lab6_priority`、`need_resched`）、`libs/list.h`、`kern/debug/assert.h`。
+
+[GUARANTEE]
+```c
+static void priority_p_init(struct run_queue *rq);
+static void priority_p_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void priority_p_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *priority_p_pick_next(struct run_queue *rq);
+static void priority_p_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+struct sched_class priority_p_sched_class;
+```
+
+[SPECIFICATION]
+- `priority_p_init` / `priority_p_dequeue` / `priority_p_pick_next`：与 `priority_np_*` 保持一致，队列按 `lab6_priority` 降序维护，同优先级保持 FIFO。
+- `priority_p_enqueue`：按降序插入并维护队列状态后，当 `current != NULL && proc != current && current != idleproc && proc->lab6_priority > current->lab6_priority` 时，立即置 `current->need_resched = 1`。
+- `priority_p_proc_tick`：若 `rq->run_list` 非空且队首进程 `head->lab6_priority > proc->lab6_priority`，置 `proc->need_resched = 1`；若队首优先级不高于当前进程则不触发抢占，同优先级保持 FIFO 连续运行。
+`````
+
+##### 实现迭代过程
+
+本部分在模块一、模块二合并完成后，借助 `oslab` 中的 Claude Code 一次完成编写与对齐：
+- 代码直接遵循 Lab 6 原始框架和 `default_sched_priority_np.c` 的命名与格式习惯；
+- 在主仓库执行 `make grade` 保持 `60/60` 满分，4 组定量测试以 `DEFS='-DSCHED_PRIO_P'` 编译无警告，并在 QEMU 中全部正常退出与通过内存检查。
 
 ---
 
@@ -1242,15 +1361,16 @@ int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf); // 子
 
 ##### 四个测试用例设计及实测结果
 
-以下数据均在合并模块一、模块二、模块三后的主仓库 `lab6/code` 中，分别以 `DEFS='-DSCHED_PRIO_NP'`（非抢占式静态优先级）、默认配置（Stride）、`DEFS='-DSCHED_RR'`（RR）直接编译并在 QEMU RISC-V 环境下实测得到（待后续实现抢占式静态优先级及组内合入 FIFO/SJF/HRRN/SRTF 后，可直接在下表继续追加对应行）。
+以下数据均在合并模块一、模块二、模块三后的主仓库 `lab6/code` 中，分别以 `DEFS='-DSCHED_PRIO_NP'`（非抢占式静态优先级）、`DEFS='-DSCHED_PRIO_P'`（抢占式静态优先级）、默认配置（Stride）、`DEFS='-DSCHED_RR'`（RR）直接编译并在 QEMU RISC-V 环境下实测得到（待组内合入 FIFO/SJF/HRRN/SRTF 后，可直接在下表继续追加对应行）。
 
 ###### 测试 1：`user/sched_prio_order.c`（多优先级排序与同优先级 FIFO）
 
-- **场景设计**：6 个等长任务（每个 burst = 200ms）同时到达，优先级依次为 `{2, 5, 1, 5, 3, 2}`。主要检验非抢占式优先级调度的排序正确性、同优先级是否严格按 FIFO 执行、以及运行中是否不被时间片打断。
+- **场景设计**：6 个等长任务（每个 burst = 200ms）同时到达，优先级依次为 `{2, 5, 1, 5, 3, 2}`。主要检验优先级调度的排序正确性、同优先级是否严格按 FIFO 执行、以及运行中是否不被时间片打断。
 
 | 调度算法 | ATT (ms) | AWT (ms) | ART (ms) | AWTT | 吞吐量 (tasks/s) | 实际完成顺序与现象 |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **PRIO_NP** | 625.00 | 428.33 | 448.33 | 3.12 | 5.60 | `T1(5)→T3(5)→T4(3)→T0(2)→T5(2)→T2(1)`，严格按优先级且同优 FIFO；各任务连续运行约 180~190ms 无打断 |
+| **PRIO_NP** | 673.33 | 475.00 | 480.00 | 3.36 | 5.17 | `T1(5)→T3(5)→T4(3)→T0(2)→T5(2)→T2(1)`，严格按优先级且同优 FIFO；各任务连续运行约 190~200ms 无打断 |
+| **PRIO_P** | 688.33 | 490.00 | 491.66 | 3.44 | 5.08 | 同批到达时执行顺序与 `PRIO_NP` 完全一致（`T1→T3→T4→T0→T5→T2`），仅受 QEMU 标定波动影响 |
 | **Stride** | 923.33 | 723.33 | 125.00 | 4.61 | 5.21 | 响应更快（ART 125ms），仍按高到低优先级顺序 `T1→T3→T4→T5→T0→T2` 完成，但因并发轮转 ATT 升高 |
 | **RR** | 1090.00 | 890.00 | 125.00 | 5.45 | 5.12 | `T0→T2→T3→T5→T1→T4`，不区分优先级，ART 低但 ATT 与 AWTT 最高 |
 
@@ -1261,17 +1381,19 @@ int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf); // 子
 | 调度算法 | ATT (ms) | AWT (ms) | ART (ms) | AWTT | 吞吐量 (tasks/s) | 现象分析 |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | **PRIO_NP** | 706.00 | 346.00 | 352.00 | 1.74 | 2.82 | 高优短作业 `T1(100ms)`、`T3(190ms)` 最先完成，避免长作业挡路，ATT、AWT、AWTT 明显最优 |
+| **PRIO_P** | 690.00 | 332.00 | 342.00 | 1.69 | 2.87 | 同批到达场景下与 `PRIO_NP` 调度序列相同（`T1→T3→T2→T4→T0`），ATT/AWTT 同样最优 |
 | **Stride** | 904.00 | 544.00 | 100.00 | 2.85 | 2.77 | 既保持 100ms 低 ART，又按 `T1→T3→T2→T4→T0` 顺序完成，在响应和周转之间取得折中 |
 | **RR** | 982.00 | 622.00 | 100.00 | 3.21 | 2.95 | ART 很低，但短作业与长作业轮流切分时间片，`T1(100ms)`、`T3(100ms)` 完成时间被拉长至 340ms、430ms（WTT 达 3.40、4.30） |
 
 ###### 测试 3：`user/sched_preempt_cmp.c`（错峰到达：非抢占与抢占/时间片对比）
 
-- **场景设计**：低优先级长任务 `L(prio=1, 600ms)` 先启动并独占 CPU 运行 150ms 后，创建高优先级短任务 `H(prio=10, 100ms)`，随后 `L` 继续跑完剩余 450ms（不调用 `yield()`）。专门用于定量测量高优任务中途到达时的响应延迟。
+- **场景设计**：低优先级长任务 `L(prio=1, 600ms)` 先启动并独占 CPU 运行 150ms 后，创建高优先级短任务 `H(prio=10, 100ms)`，随后 `L` 继续跑完剩余 450ms（不调用 `yield()`）。专门用于定量测量高优任务中途到达时的响应延迟，直接对比 `PRIO_NP` 与 `PRIO_P`。
 
 | 调度算法 | `H` 响应时间 RT (ms) | `H` 等待时间 WT (ms) | `H` 周转时间 TT (ms) | `H` 带权周转 WTT | `L` 周转时间 TT (ms) | 现象分析 |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **PRIO_NP** | 440 | 440 | 540 | 5.40 | 580 | 非抢占：`H` 虽然优先级远高于 `L`，仍必须等 `L` 跑完剩余约 440ms 后才能启动 |
-| **Stride** | 100 | 90 | 190 | 1.90 | 670 | `L` 时间片用完后切出，`H` 凭借 10:1 的高权重迅速完成 |
+| **PRIO_NP** | 430 | 430 | 530 | 5.30 | 570 | 非抢占：`H` 虽然优先级远高于 `L`，仍必须等 `L` 跑完剩余约 430ms 后才能启动，综合 `ATT=550.00ms / ART=215.00ms / AWTT=3.12` |
+| **PRIO_P** | **10** | **0** | **100** | **1.00** | 680 | 抢占：`L` 降回低优先级后在下一个时钟节拍（10ms 内）即被 `H` 抢占，`H` 连续跑完后才恢复 `L`，综合 `ATT=390.00ms / ART=5.00ms / AWTT=1.06` 明显优于其余算法 |
+| **Stride** | 100 | 90 | 190 | 1.90 | 670 | `L` 时间片用完后切出，`H` 凭借 10:1 的高权重迅速完成，但响应和周转均慢于 `PRIO_P` |
 | **RR** | 50 | 90 | 190 | 1.90 | 700 | 仅等 1 个时间片（50ms）即响应，随后与 `L` 按 1:1 轮转完成 |
 
 ###### 测试 4：`user/sched_starve.c`（低优先级饥饿与公平性）
@@ -1281,6 +1403,7 @@ int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf); // 子
 | 调度算法 | 高优组 ATT / ART (ms) | 低优 `Task0` RT (ms) | 低优 `Task0` WT (ms) | 低优 `Task0` TT (ms) | 低优 `Task0` WTT | 现象分析 |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | **PRIO_NP** | 424.00 / 282.00 | 710 | 690 | 840 | 5.60 | `Task0` 必须等全部 5 个高优任务结束后才开始运行；若高优任务不断到来，`Task0` 会一直得不到 CPU（饥饿） |
+| **PRIO_P** | 436.00 / 288.00 | 740 | 750 | 900 | 6.00 | 与 `PRIO_NP` 一样存在低优先级饥饿风险：高优组全部跑完后 `Task0` 才首次获得 CPU |
 | **Stride** | 800.00 / 150.00 | 0 | 760 | 910 | 6.06 | `Task0` 很快获得首次响应，并持续按 1:8 份额推进，不会饥饿；同时高优组全部先于 `Task0` 完成 |
 | **RR** | 852.00 / 150.00 | 0 | 490 | 640 | 4.26 | 所有任务平等分时间片，低优无饥饿，但高优任务无任何优先保障 |
 
@@ -1289,7 +1412,7 @@ int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf); // 子
 | 调度算法 | 响应时间 (ART) | 周转/带权周转 (ATT/AWTT) | 优先级保障 | 饥饿风险 | 适用范围 |
 | --- | --- | --- | --- | --- | --- |
 | **非抢占式静态优先级（PRIO_NP）** | 较差（高优若中途到达仍需等待当前进程结束） | 同批到达且高优偏短时较好 | 强（同批就绪严格按优先级） | **有**（低优可能饿死） | 任务重要度分明、执行过程不宜被打断的批处理系统或分级后台队列 |
-| **抢占式静态优先级** | 高优任务极佳，低优较差 | 中等偏优 | **最强**（高优可立即抢占） | **有**（需配合老化或优先级继承） | 实时控制、紧急告警处理、对高优先级响应延迟敏感的系统 |
+| **抢占式静态优先级（PRIO_P）** | 高优任务极佳（`sched_preempt_cmp` 中 `H` 的 RT 仅 10ms），低优较差 | 错峰高优短任务场景最优（综合 AWTT=1.06） | **最强**（高优可立即抢占） | **有**（需配合老化或优先级继承） | 实时控制、紧急告警处理、对高优先级响应延迟敏感的系统 |
 | **Stride Scheduling** | 较好（按时间片轮转响应） | 中等（高于串行类算法） | 按优先级比例分配 CPU | **无** | 多租户服务器、需要按权重确定性分配算力且防止低优饥饿的场景 |
 | **RR（时间片轮转）** | **很好**（所有任务快速响应） | 较差（轮转拉长单任务完成时间） | 无 | **无** | 通用分时交互系统、多用户终端与桌面环境 |
 | **FIFO（先来先服务）** | 差（易受长作业阻塞） | 差（长短混合时护航效应严重） | 无 | **无** | 作业运行时间相近、对交互响应无要求的简单批处理队列 |
@@ -1297,36 +1420,83 @@ int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf); // 子
 
 ---
 
-#### 算法二：抢占式静态优先级调度
-
-（待后续实现抢占式静态优先级调度后补充，并补充同一套 4 组测试用例下的实测数据与 PRIO_NP 直接对比。）
-
----
-
 ## 五、测试与验证
 
-### Challenge 1 算法一（非抢占式静态优先级）主仓库实测
+### Challenge 1（非抢占式与抢占式静态优先级）主仓库实测
 
 合并模块一、模块二后，直接在 `lab6/code` 中通过编译期宏切换调度类运行 4 组定量测试：
 ```bash
+# 非抢占式静态优先级（PRIO_NP）
 make clean && make build-sched_prio_order DEFS='-DSCHED_PRIO_NP' && make qemu
 make clean && make build-sched_mixed DEFS='-DSCHED_PRIO_NP' && make qemu
 make clean && make build-sched_preempt_cmp DEFS='-DSCHED_PRIO_NP' && make qemu
 make clean && make build-sched_starve DEFS='-DSCHED_PRIO_NP' && make qemu
+
+# 抢占式静态优先级（PRIO_P）
+make clean && make build-sched_prio_order DEFS='-DSCHED_PRIO_P' && make qemu
+make clean && make build-sched_mixed DEFS='-DSCHED_PRIO_P' && make qemu
+make clean && make build-sched_preempt_cmp DEFS='-DSCHED_PRIO_P' && make qemu
+make clean && make build-sched_starve DEFS='-DSCHED_PRIO_P' && make qemu
 ```
-（不传 `DEFS` 默认运行 Stride，传 `DEFS='-DSCHED_RR'` 运行 RR。）全部 4 组测试在 `PRIO_NP`、Stride、RR 下均无警告编译通过，在 QEMU 中正常输出 `all user-mode processes have quit.` 与 `init check memory pass.`，实测数据已汇总至第四节表格中。
+（不传 `DEFS` 默认运行 Stride，传 `DEFS='-DSCHED_RR'` 运行 RR。）全部 4 组测试在 `PRIO_NP`、`PRIO_P`、Stride、RR 下均无警告编译通过，在 QEMU 中正常输出 `all user-mode processes have quit.` 与 `init check memory pass.`，实测数据已汇总至第四节表格中。
 
 ### 联调运行与 `make grade` 验证
 
-合并模块一、模块二、模块三的代码后，执行 `make -j4` 构建成功。常规 QEMU 运行 `user/priority.c` 能正常完成，输出包含 `sched result: 1 2 2 3 3`、`all user-mode processes have quit.` 和 `init check memory pass.`（`sched result` 随运行环境波动，指导书示例为 `1 1 2 2 3`）。`make grade` 注入测试结果为 `[Test RR Scheduler] PASS`、`[Test Stride Scheduler] PASS`、`check output OK`，最终 `Total Score: 60/60`。
+合并模块一、模块二、模块三的代码后，在 `lab6/code` 目录下分别运行 `make build-priority && make qemu` 和 `make grade`。联调时移除了 `print_ticks()` 中 `DEBUG_GRADE` 下 100 tick 的 `EOT` panic，保留 tick 统计输出；否则约 2 秒的 `priority` 测试会提前终止（详见功能模块一的第三次迭代）。
 
-联调时移除了 `print_ticks()` 中 `DEBUG_GRADE` 下 100 tick 的 `EOT` panic，保留 tick 统计输出；否则约 2 秒的 `priority` 测试会提前终止。该修改详见功能模块一的第三次迭代。
+#### 1. Stride 调度器运行 `priority`
 
-**测试截图：**
+运行 `make clean && make build-priority && make qemu`：
 
-![make qemu 运行 priority 测试结果](./images/stride_priority_result.png)
+![Stride 调度器运行 priority 结果](./images/stride.png)
 
-![make grade 测试通过结果](./images/lab6_grade_result.png)
+可以看到输出了：
+```text
+sched class: stride_scheduler
+...
+child pid 7, acc 1516000, time 2010
+child pid 6, acc 1256000, time 2010
+child pid 5, acc 1000000, time 2010
+child pid 4, acc 752000, time 2010
+child pid 3, acc 504000, time 2010
+...
+sched result: 1 1 2 2 3
+all user-mode processes have quit.
+init check memory pass.
+```
+五个子进程的优先级依次为 1~5，累计执行次数之比约为 `1.00 : 1.49 : 1.98 : 2.49 : 3.01`，`sched result: 1 1 2 2 3` 与指导书示例一致，说明 Stride 调度器按优先级比例分配 CPU 时间，且退出后内存检查通过。
+
+#### 2. `make grade` 评分测试
+
+运行 `make grade`：
+
+![make grade 测试通过结果](./images/make_grade.png)
+
+可以看到输出了 `RR Scheduler: OK`、`Stride Scheduler: OK`、`check result: OK`、`check output: OK`，总分 `Total Score: 60/60`。
+
+#### 3. Challenge 1 非抢占式优先级排序与同优 FIFO 验证
+
+运行 `make clean && make build-sched_prio_order DEFS='-DSCHED_PRIO_NP' && make qemu`：
+
+![PRIO_NP 多优先级排序与同优 FIFO 结果](./images/prio_np_order.png)
+
+可以看到 `sched class: priority_np_scheduler`，6 个 200ms 任务按 `Task1(prio=5,190ms) -> Task3(prio=5,380ms) -> Task4(prio=3,580ms) -> Task0(prio=2,770ms) -> Task5(prio=2,960ms) -> Task2(prio=1,1160ms)` 依次完成，`ATT=673.33 ms`、`AWT=475.00 ms`、`ART=480.00 ms`、`AWTT=3.36`。优先级 5 的 `Task1` 先于 `Task3`，优先级 2 的 `Task0` 先于 `Task5`，且每个任务从 `FirstRun` 到 `Finish` 连续执行约 190~200ms 没有被打断，验证了高优先级优先、同优先级 FIFO 和非抢占连续运行三个特性。
+
+#### 4. Challenge 1 错峰到达抢占对比（`PRIO_NP` vs `PRIO_P`）
+
+分别以 `-DSCHED_PRIO_NP` 和 `-DSCHED_PRIO_P` 编译运行 `sched_preempt_cmp`：
+
+**非抢占式静态优先级（`PRIO_NP`）：**
+
+![PRIO_NP 错峰到达测试结果](./images/prio_np_preempt_cmp.png)
+
+可以看到 `L(prio=1)` 在 `t=140ms` 处创建高优先级任务 `H(prio=10)` 后并没有被抢占，一直运行到 `570ms` 结束，`H` 才在 `570ms` 开始运行，因此 `H` 的 `RT=430ms`、`WT=430ms`、`TT=530ms`、`WTT=5.30`，综合 `ATT=550.00 ms`、`AWTT=3.12`。
+
+**抢占式静态优先级（`PRIO_P`）：**
+
+![PRIO_P 错峰到达测试结果](./images/prio_p_preempt_cmp.png)
+
+可以看到同样在 `t=140ms` 处创建 `H(prio=10)` 后，`L` 降回优先级 1，下一个时钟节拍（`t=150ms`）`H` 立刻抢占 `L` 并连续运行到 `240ms` 结束，之后才恢复 `L` 执行到 `680ms`。`H` 的响应时间从 `430ms` 降到了 `10ms`，`WT=0ms`、`TT=100ms`、`WTT=1.00`，综合 `ATT` 从 `550.00ms` 降到 `390.00ms`，`AWTT` 从 `3.12` 降到 `1.06`，直接验证了抢占式与非抢占式优先级调度的核心差异。
 
 ---
 

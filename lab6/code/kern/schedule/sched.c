@@ -54,6 +54,8 @@ void sched_init(void)
 
 #if defined(SCHED_PRIO_NP)
     sched_class = &priority_np_sched_class;
+#elif defined(SCHED_PRIO_P)
+    sched_class = &priority_p_sched_class;
 #elif defined(SCHED_RR)
     sched_class = &default_sched_class;
 #else
