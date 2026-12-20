@@ -52,7 +52,13 @@ void sched_init(void)
 {
     list_init(&timer_list);
 
+#if defined(SCHED_PRIO_NP)
+    sched_class = &priority_np_sched_class;
+#elif defined(SCHED_RR)
+    sched_class = &default_sched_class;
+#else
     sched_class = &stride_sched_class;
+#endif
 
     rq = &__rq;
     rq->max_time_slice = MAX_TIME_SLICE;

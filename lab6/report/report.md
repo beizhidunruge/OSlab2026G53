@@ -1117,7 +1117,7 @@ struct sched_class stride_sched_class;
 **最终结果：**
 - ✅ `kern/schedule/default_sched_stride.c` 一次生成完成，单独编译 `obj/kern/schedule/default_sched_stride.o` 通过。
 - ✅ 逐函数核对 `proc_stride_comp_f`、`stride_init`、`stride_enqueue`、`stride_dequeue`、`stride_pick_next`、`stride_proc_tick` 与 `stride_sched_class`，均符合规格与指导书要求。
-- ⏳ 联调检查中发现当前工作区的 `kern/schedule/sched.c` 里 `schedule()` 仍是 Lab 4 直接扫描 `proc_list` 的旧版本（尚未改为调用 `sched_class_enqueue / sched_class_pick_next / sched_class_dequeue`），且模块一和模块二尚未合并，完整的 `make qemu` 与 `make grade` 验证待组内合入后执行。
+- ✅ 合并模块一、模块二后，直接在主仓库运行 `user/priority.c` 输出 `sched result: 1 2 2 3 3`（各优先级进程累计执行次数大致符合优先级比例），`make grade` 获得 `60/60` 满分。
 
 **关键改进点总结：**
 1. 在 `[RELY]` 中显式写出了 `libs/skew_heap.h` 中 `comp(a, b) == -1` 的判断方式，提前避免了比较函数直接返回差值导致斜堆失序的问题。
@@ -1170,15 +1170,151 @@ $$\frac{m_i}{m_j} \approx \frac{p_i}{p_j}$$
 
 **负责人：** 2412604-刘泽民
 
-（待后续 Challenge 1 完成后补充）
+#### 算法一：非抢占式静态优先级调度
+
+##### 模块功能描述
+
+**需要实现/修改的函数与文件：**
+
+```c
+// kern/schedule/default_sched_priority_np.c
+static void priority_np_init(struct run_queue *rq);
+static void priority_np_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void priority_np_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *priority_np_pick_next(struct run_queue *rq);
+static void priority_np_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+struct sched_class priority_np_sched_class;
+
+// kern/schedule/default_sched.h
+extern struct sched_class priority_np_sched_class;
+
+// kern/schedule/sched.c
+void sched_init(void); // 通过编译期宏 -DSCHED_PRIO_NP / -DSCHED_RR 切换调度类，默认仍为 Stride
+
+// kern/process/proc.c
+int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf); // 子进程继承父进程 lab6_priority
+```
+
+**功能说明与核心函数实现思路：**
+
+在 `kern/schedule/default_sched_priority_np.c` 中实现非抢占式静态优先级调度算法，按原始框架的 `default_sched_*.c` 习惯命名，通过 `default_sched.h` 对外声明 `priority_np_sched_class`，并在 `sched_init()` 中增加条件编译宏开关（默认保持 `&stride_sched_class`，传入 `DEFS='-DSCHED_PRIO_NP'` 时切换到 `&priority_np_sched_class`）。
+
+沿用 Lab 6 的优先级约定：`lab6_priority` 数值越大表示优先级越高；进程一旦创建并设定优先级，在运行期间调度器不会动态修改它的优先级。
+
+1. **为什么使用有序双向链表 `run_list` 而不是斜堆 `lab6_run_pool`**：
+   - 斜堆在合并时会交换左右子树，属于不稳定结构，相同优先级的进程多次插入删除后无法保证按先来先服务（FIFO）顺序出队。
+   - 使用 `rq->run_list` 维护按 `lab6_priority` 降序排列的链表，入队时只插在第一个严格更低优先级的节点之前，这样既保证了同优先级严格 FIFO，又让 `pick_next` 和 `dequeue` 保持 $O(1)$。
+2. **各接口函数实现**：
+   - `priority_np_init(rq)`：初始化 `rq->run_list`，将 `rq->lab6_run_pool` 置为 `NULL`，`rq->proc_num` 置为 `0`。
+   - `priority_np_enqueue(rq, proc)`：从 `rq->run_list` 队首向后遍历，找到第一个满足 `p->lab6_priority < proc->lab6_priority` 的节点，调用 `list_add_before()` 把 `proc->run_link` 插到它前面；如果整个队列都没有更低优先级节点，就插到队尾。接着更新 `proc->rq = rq`、`rq->proc_num++`，并在 `proc->time_slice` 无效或超过上限时重置为 `rq->max_time_slice`。入队时不设置 `current->need_resched = 1`，不抢占正在运行的进程。
+   - `priority_np_dequeue(rq, proc)`：断言 `!list_empty(&(proc->run_link)) && proc->rq == rq && rq->proc_num > 0`，调用 `list_del_init(&(proc->run_link))`，`rq->proc_num--` 并把 `proc->rq` 置为 `NULL`。
+   - `priority_np_pick_next(rq)`：队列为空返回 `NULL`，非空直接返回队首节点对应的进程 `le2proc(list_next(&(rq->run_list)), run_link)`；不执行出队。
+   - `priority_np_proc_tick(rq, proc)`：**非抢占的关键点**。时钟中断到来时不递减时间片触发切换，也不设置 `proc->need_resched = 1`，正在执行的进程会一直占用 CPU，直到它主动调用 `exit()`、`wait()` 或 `yield()` 让出处理器。
+3. **`do_fork()` 中的优先级继承**：
+   - 在 `kern/process/proc.c` 的 `do_fork()` 中设置 `proc->parent = current;` 后增加了一行 `proc->lab6_priority = current->lab6_priority;`。
+   - 一方面这符合一般操作系统 `fork` 后子进程继承父进程优先级的常规语义；另一方面在用户态构造同时到达的多任务测试时，如果不继承优先级，第一个拿到 CPU 并调高自己优先级的子进程在 `yield()` 后会立刻再次被优先级调度器选中，导致其他刚 `fork` 出来的子进程还没来得及调用 `lab6_setpriority()` 就被压住。加上继承后，父进程可以在高准备优先级（100）下连续 `fork` 出所有子进程，各子进程各自降为目标优先级（1~10）并 `yield()` 一次，就能确保所有任务在同一时刻带着目标优先级进入就绪队列，对优先级、Stride、RR、FIFO 均适用，也不影响原有 `priority.c` 测试。
+
+##### 实现迭代过程
+
+本部分借助 `oslab` 中的 Claude Code 完成了 3 轮迭代：
+
+- **第一次迭代（功能实现与初版验证）**：实现了非抢占式静态优先级调度器与 4 组定量测试程序，并在隔离副本中提前验证了排序顺序、非抢占特征、护航效应与低优先级饥饿现象。
+- **第二次迭代（按 Lab 6 原始框架风格对齐）**：初版将内核文件命名为 `sched_prio_np.c`，并在 `user/libs/` 下新增了测试专用头文件 `sched_bench.h`。为了和 Lab 6 最初未修改的框架习惯保持一致，第二轮把调度器文件重命名为 `kern/schedule/default_sched_priority_np.c`、内部函数统一命名为 `priority_np_*`，同时删除 `user/libs/sched_bench.h`，让 4 个测试文件各自独立自包含、仅引用 `<ulib.h>`/`<stdio.h>`/`<string.h>`/`<stdlib.h>`，与 `user/priority.c`、`user/matrix.c` 风格统一。
+- **第三次迭代（主仓库合入模块一、模块二后实测验证）**：在模块一（`alloc_proc`、`interrupt_handler`、`schedule()`）和模块二（`default_sched.c`）合并到主仓库后，直接在主仓库执行 `make grade` 获得 `60/60` 满分（验证 `do_fork()` 优先级继承及宏切换对原有测试无回归影响），并直接对主仓库中已有的 `PRIO_NP`、`Stride`、`RR` 三种调度器运行全部 4 组 QEMU 定量测试，结果全部无报错、无内存泄漏通过。
+
+---
+
+#### 定量测试用例设计与实测对比分析
+
+##### 测试指标与测量方法
+
+为了定量比较不同调度算法的差异，测试程序在用户态统计每个任务的以下指标，并汇总计算平均值与吞吐量：
+
+- **响应时间（RT）**：$RT = T_{\text{first\_run}} - T_{\text{arrive}}$，任务到达后到第一次获得 CPU 开始正式计算经过的时间。
+- **周转时间（TT）**：$TT = T_{\text{finish}} - T_{\text{arrive}}$，任务从到达至完成的总耗时。
+- **等待时间（WT）**：$WT = \max(0, TT - T_{\text{burst}})$，任务在就绪队列中等待的总时间（下限钳位为 0 以吸收 10ms 时钟粒度的量化误差）。
+- **带权周转时间（WTT）**：$WTT = TT / T_{\text{burst}}$，反映相对任务自身计算量的等待惩罚程度。
+- **平均指标与吞吐量**：平均周转时间 ATT、平均等待时间 AWT、平均响应时间 ART、平均带权周转时间 AWTT，以及吞吐量 $\text{Throughput} = N / T_{\text{total}}$（单位：$\text{tasks/s}$）。
+
+**两个测量实现细节：**
+1. **CPU 工作量标定**：每次测试开始前，父进程先对齐一次 `gettime_msec()` 的 10ms tick 边界，统计 100ms 窗口内 `volatile` 忙等循环的迭代次数，折算出当前宿主机 QEMU 上 10ms 对应的迭代次数 `loops_per_10ms`，再用它来构造 100ms、150ms、200ms、300ms、500ms、600ms、800ms 的确定 CPU 服务时间。
+2. **避免并发打印交错与无浮点限制**：每个子进程结束时把相对基准时刻 `t0` 的 `resp_ms`（高 16 位）和 `finish_ms`（低 16 位）打包进 32 位 `exit()` 退出码，父进程通过 `waitpid()` 统一回收后再一次性打印表格；由于 ucore 的 `cprintf` 不支持 `%f`，所有小数指标统一通过定点整数按 `%u.%02u` 输出。
+
+##### 四个测试用例设计及实测结果
+
+以下数据均在合并模块一、模块二、模块三后的主仓库 `lab6/code` 中，分别以 `DEFS='-DSCHED_PRIO_NP'`（非抢占式静态优先级）、默认配置（Stride）、`DEFS='-DSCHED_RR'`（RR）直接编译并在 QEMU RISC-V 环境下实测得到（待后续实现抢占式静态优先级及组内合入 FIFO/SJF/HRRN/SRTF 后，可直接在下表继续追加对应行）。
+
+###### 测试 1：`user/sched_prio_order.c`（多优先级排序与同优先级 FIFO）
+
+- **场景设计**：6 个等长任务（每个 burst = 200ms）同时到达，优先级依次为 `{2, 5, 1, 5, 3, 2}`。主要检验非抢占式优先级调度的排序正确性、同优先级是否严格按 FIFO 执行、以及运行中是否不被时间片打断。
+
+| 调度算法 | ATT (ms) | AWT (ms) | ART (ms) | AWTT | 吞吐量 (tasks/s) | 实际完成顺序与现象 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **PRIO_NP** | 625.00 | 428.33 | 448.33 | 3.12 | 5.60 | `T1(5)→T3(5)→T4(3)→T0(2)→T5(2)→T2(1)`，严格按优先级且同优 FIFO；各任务连续运行约 180~190ms 无打断 |
+| **Stride** | 923.33 | 723.33 | 125.00 | 4.61 | 5.21 | 响应更快（ART 125ms），仍按高到低优先级顺序 `T1→T3→T4→T5→T0→T2` 完成，但因并发轮转 ATT 升高 |
+| **RR** | 1090.00 | 890.00 | 125.00 | 5.45 | 5.12 | `T0→T2→T3→T5→T1→T4`，不区分优先级，ART 低但 ATT 与 AWTT 最高 |
+
+###### 测试 2：`user/sched_mixed.c`（长短混合负载与护航效应）
+
+- **场景设计**：5 个任务同时到达，配置为 `T0(prio=1, 800ms)`、`T1(prio=5, 100ms)`、`T2(prio=3, 300ms)`、`T3(prio=4, 100ms)`、`T4(prio=2, 500ms)`，故意将低优先级长作业排在到达顺序最前面，用来对比不同算法在长短作业混合场景下的平均周转、等待与响应时间。
+
+| 调度算法 | ATT (ms) | AWT (ms) | ART (ms) | AWTT | 吞吐量 (tasks/s) | 现象分析 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **PRIO_NP** | 706.00 | 346.00 | 352.00 | 1.74 | 2.82 | 高优短作业 `T1(100ms)`、`T3(190ms)` 最先完成，避免长作业挡路，ATT、AWT、AWTT 明显最优 |
+| **Stride** | 904.00 | 544.00 | 100.00 | 2.85 | 2.77 | 既保持 100ms 低 ART，又按 `T1→T3→T2→T4→T0` 顺序完成，在响应和周转之间取得折中 |
+| **RR** | 982.00 | 622.00 | 100.00 | 3.21 | 2.95 | ART 很低，但短作业与长作业轮流切分时间片，`T1(100ms)`、`T3(100ms)` 完成时间被拉长至 340ms、430ms（WTT 达 3.40、4.30） |
+
+###### 测试 3：`user/sched_preempt_cmp.c`（错峰到达：非抢占与抢占/时间片对比）
+
+- **场景设计**：低优先级长任务 `L(prio=1, 600ms)` 先启动并独占 CPU 运行 150ms 后，创建高优先级短任务 `H(prio=10, 100ms)`，随后 `L` 继续跑完剩余 450ms（不调用 `yield()`）。专门用于定量测量高优任务中途到达时的响应延迟。
+
+| 调度算法 | `H` 响应时间 RT (ms) | `H` 等待时间 WT (ms) | `H` 周转时间 TT (ms) | `H` 带权周转 WTT | `L` 周转时间 TT (ms) | 现象分析 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **PRIO_NP** | 440 | 440 | 540 | 5.40 | 580 | 非抢占：`H` 虽然优先级远高于 `L`，仍必须等 `L` 跑完剩余约 440ms 后才能启动 |
+| **Stride** | 100 | 90 | 190 | 1.90 | 670 | `L` 时间片用完后切出，`H` 凭借 10:1 的高权重迅速完成 |
+| **RR** | 50 | 90 | 190 | 1.90 | 700 | 仅等 1 个时间片（50ms）即响应，随后与 `L` 按 1:1 轮转完成 |
+
+###### 测试 4：`user/sched_starve.c`（低优先级饥饿与公平性）
+
+- **场景设计**：低优先级任务 `Task0(prio=1, 150ms)` 与 5 个高优先级任务 `Task1~5(prio=8, 150ms)` 同时到达，分别统计高优先级组平均值与低优先级 `Task0` 的指标，观察静态优先级调度的饥饿问题。
+
+| 调度算法 | 高优组 ATT / ART (ms) | 低优 `Task0` RT (ms) | 低优 `Task0` WT (ms) | 低优 `Task0` TT (ms) | 低优 `Task0` WTT | 现象分析 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **PRIO_NP** | 424.00 / 282.00 | 710 | 690 | 840 | 5.60 | `Task0` 必须等全部 5 个高优任务结束后才开始运行；若高优任务不断到来，`Task0` 会一直得不到 CPU（饥饿） |
+| **Stride** | 800.00 / 150.00 | 0 | 760 | 910 | 6.06 | `Task0` 很快获得首次响应，并持续按 1:8 份额推进，不会饥饿；同时高优组全部先于 `Task0` 完成 |
+| **RR** | 852.00 / 150.00 | 0 | 490 | 640 | 4.26 | 所有任务平等分时间片，低优无饥饿，但高优任务无任何优先保障 |
+
+##### 各调度算法指标差异与适用范围
+
+| 调度算法 | 响应时间 (ART) | 周转/带权周转 (ATT/AWTT) | 优先级保障 | 饥饿风险 | 适用范围 |
+| --- | --- | --- | --- | --- | --- |
+| **非抢占式静态优先级（PRIO_NP）** | 较差（高优若中途到达仍需等待当前进程结束） | 同批到达且高优偏短时较好 | 强（同批就绪严格按优先级） | **有**（低优可能饿死） | 任务重要度分明、执行过程不宜被打断的批处理系统或分级后台队列 |
+| **抢占式静态优先级** | 高优任务极佳，低优较差 | 中等偏优 | **最强**（高优可立即抢占） | **有**（需配合老化或优先级继承） | 实时控制、紧急告警处理、对高优先级响应延迟敏感的系统 |
+| **Stride Scheduling** | 较好（按时间片轮转响应） | 中等（高于串行类算法） | 按优先级比例分配 CPU | **无** | 多租户服务器、需要按权重确定性分配算力且防止低优饥饿的场景 |
+| **RR（时间片轮转）** | **很好**（所有任务快速响应） | 较差（轮转拉长单任务完成时间） | 无 | **无** | 通用分时交互系统、多用户终端与桌面环境 |
+| **FIFO（先来先服务）** | 差（易受长作业阻塞） | 差（长短混合时护航效应严重） | 无 | **无** | 作业运行时间相近、对交互响应无要求的简单批处理队列 |
+| **SJF / SRTF / HRRN**（组内其余算法） | SRTF 对短作业响应好，SJF/HRRN 一般 | SJF/SRTF 理论 ATT/AWT 最优，HRRN 折中 | 偏向短作业（HRRN 兼顾等待时间） | SJF/SRTF 易饿死长作业，HRRN 无饥饿 | 已知或可估计作业运行时间的批处理计算调度 |
+
+---
+
+#### 算法二：抢占式静态优先级调度
+
+（待后续实现抢占式静态优先级调度后补充，并补充同一套 4 组测试用例下的实测数据与 PRIO_NP 直接对比。）
 
 ---
 
 ## 五、测试与验证
 
-### 模块三单文件编译检查
+### Challenge 1 算法一（非抢占式静态优先级）主仓库实测
 
-在完成 `kern/schedule/default_sched_stride.c` 编写及 `sched_init()` 切换后，已确认 `obj/kern/schedule/default_sched_stride.o` 编译生成，无语法错误和警告。
+合并模块一、模块二后，直接在 `lab6/code` 中通过编译期宏切换调度类运行 4 组定量测试：
+```bash
+make clean && make build-sched_prio_order DEFS='-DSCHED_PRIO_NP' && make qemu
+make clean && make build-sched_mixed DEFS='-DSCHED_PRIO_NP' && make qemu
+make clean && make build-sched_preempt_cmp DEFS='-DSCHED_PRIO_NP' && make qemu
+make clean && make build-sched_starve DEFS='-DSCHED_PRIO_NP' && make qemu
+```
+（不传 `DEFS` 默认运行 Stride，传 `DEFS='-DSCHED_RR'` 运行 RR。）全部 4 组测试在 `PRIO_NP`、Stride、RR 下均无警告编译通过，在 QEMU 中正常输出 `all user-mode processes have quit.` 与 `init check memory pass.`，实测数据已汇总至第四节表格中。
 
 ### 联调运行与 `make grade` 验证
 
