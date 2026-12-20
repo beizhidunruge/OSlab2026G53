@@ -22,10 +22,6 @@
 static void print_ticks()
 {
     cprintf("%d ticks\n", TICK_NUM);
-#ifdef DEBUG_GRADE
-    cprintf("End of Test.\n");
-    panic("EOT: kernel seems ok.");
-#endif
 }
 
 /* idt_init - initialize IDT to each of the entry points in kern/trap/vectors.S */
@@ -96,7 +92,7 @@ void print_regs(struct pushregs *gpr)
 
 extern struct mm_struct *check_mm_struct;
 
-//lab6 function1-2 YOUR CODE update interrupt_handler
+//lab6 function1-2 2412591 update interrupt_handler
 
 void kernel_execve_ret(struct trapframe *tf, uintptr_t kstacktop);
 
@@ -123,7 +119,7 @@ void interrupt_handler(struct trapframe *tf) {
         // 再累加计数，避免只计数而遗漏下一次事件设置。
         clock_set_next_event();
         ticks++;
-        if (current != NULL) current->need_resched = 1;
+        if (current != NULL) sched_class_proc_tick(current);
         // 计数到达 TICK_NUM 的整数倍时输出一次统计信息。
         if (ticks % TICK_NUM == 0) {
             print_ticks();

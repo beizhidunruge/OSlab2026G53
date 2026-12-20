@@ -91,30 +91,23 @@ void wakeup_proc(struct proc_struct *proc)
 void schedule(void)
 {
     bool intr_flag;
-    list_entry_t *le, *last;
     struct proc_struct *next = NULL;
 
     local_intr_save(intr_flag);
     {
         current->need_resched = 0;
 
-        // 轮转调度：从当前进程之后开始查找；若当前是空闲线程，则从链表头开始查找。
-        last = (current == idleproc) ? &proc_list : &(current->list_link);
-        le = last;
-        do
+        if (current->state == PROC_RUNNABLE)
         {
-            if ((le = list_next(le)) != &proc_list)
-            {
-                next = le2proc(le, list_link);
-                // idleproc 只作为兜底，不参与普通的候选选择。
-                if (next != idleproc && next->state == PROC_RUNNABLE)
-                {
-                    break;
-                }
-            }
-        } while (le != last);
+            sched_class_enqueue(current);
+        }
 
-        if (next == NULL || next->state != PROC_RUNNABLE)
+        if ((next = sched_class_pick_next()) != NULL)
+        {
+            sched_class_dequeue(next);
+        }
+
+        if (next == NULL)
         {
             next = idleproc;
         }
