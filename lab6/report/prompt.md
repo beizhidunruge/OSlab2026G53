@@ -557,3 +557,194 @@ struct sched_class stride_sched_class;
 
 - 定义全局结构体变量 `struct sched_class stride_sched_class`（非 `static`，与 `default_sched.h` 的 `extern` 声明匹配），将调度类名称设为 `"stride_scheduler"`，并将 `init`、`enqueue`、`dequeue`、`pick_next`、`proc_tick` 五个函数指针分别绑定至 `stride_init`、`stride_enqueue`、`stride_dequeue`、`stride_pick_next`、`stride_proc_tick`。
 `````
+
+---
+
+## Challenge 1：FIFO 与 HRRN 调度算法
+
+**负责人：** 2412591-贺翰林
+
+````markdown
+[PROMPT]
+
+**任务**：在 ucore lab6 的调度器框架上实现 Challenge 1 的 FIFO（先来先服务）和 HRRN（最高响应比优先）两个非抢占式调度算法，并补齐可重复测试所需的预计服务时间接口、调度类切换方式和用户态测试程序。
+
+**操作要求**：
+
+- 必须在项目中新增或修改实际文件，不能只展示代码片段。
+- 保持 `struct sched_class` 的五个接口和 `sched.c` 的通用 `schedule()` 流程不变，不修改 RR/Stride 的调度策略。FIFO/HRRN 通过空实现 `proc_tick` 实现非抢占，不能照搬 RR 的时间片逻辑。
+- 新增 `kern/schedule/sched_common.[ch]`、`kern/schedule/sched_fifo.c`、`kern/schedule/sched_hrrn.c`，并在 `default_sched.h` 中声明 `fifo_sched_class`、`hrrn_sched_class`。
+- 为 HRRN 在 `proc_struct` 中增加 `uint32_t burst_time` 和 `size_t enqueue_time` 字段，并在 `alloc_proc()` 中初始化；新增 `SYS_lab6_set_burst`（系统调用号 253）及用户态封装 `lab6_setburst()`，使父进程可以按 pid 设置子进程的预计 CPU burst。
+- 在 Makefile 中增加 `SCHED` 构建变量，支持 `fifo`、`hrrn`、`rr`、`stride`，默认保持 `stride`；`sched_init()` 根据该变量选择调度类，未知值应报错。更改 `SCHED` 后需清理旧对象，避免复用旧配置。
+- 新增最小测试程序 `user/sched_test.c`，用已知 burst 和到达延迟构造 T1、T2 两个场景，记录每个作业的 burst、开始时间、结束时间和完成顺序。不修改评分脚本、注入脚本或已有用户测试程序，不新增日志文件。
+- 完成后分别以 `SCHED=fifo`、`SCHED=hrrn` 构建并运行测试；默认 `stride` 下原有 `make grade` 必须仍然通过（60/60）。
+
+**输出要求**：使用下面 `[RELY]`、`[GUARANTEE]`、`[SPECIFICATION]` 中的真实接口和规格完成实现。代码应尽量复用 `struct sched_class` 和公共链表操作，不引入新的全局调度队列；测试输出应能被直接解析，用于计算等待时间、周转时间和完成顺序。
+
+[RELY]
+
+// 当前调度框架（已有）
+
+```c
+struct sched_class {
+    const char *name;
+    void (*init)(struct run_queue *rq);
+    void (*enqueue)(struct run_queue *rq, struct proc_struct *proc);
+    void (*dequeue)(struct run_queue *rq, struct proc_struct *proc);
+    struct proc_struct *(*pick_next)(struct run_queue *rq);
+    void (*proc_tick)(struct run_queue *rq, struct proc_struct *proc);
+};
+
+struct run_queue {
+    list_entry_t run_list;
+    unsigned int proc_num;
+    int max_time_slice;
+    skew_heap_entry_t *lab6_run_pool;
+};
+```
+
+- `sched.c` 中已有 `sched_class_enqueue()`、`sched_class_dequeue()`、`sched_class_pick_next()` 和 `sched_class_proc_tick()`；`schedule()` 在选中 `next` 后会调用 `sched_class_dequeue(next)`，所以 `pick_next()` 只能选择、不能摘链。
+- `sched.c` 中全局 `sched_class` 由 `sched_init()` 绑定；模板当前默认绑定 `stride_sched_class`。Makefile 需要通过编译宏把所选调度类传给 `sched_init()`。
+- `struct proc_struct` 已有 `state`、`pid`、`runs`、`rq`、`run_link`、`time_slice`、`need_resched`、`lab6_run_pool`、`lab6_stride`、`lab6_priority` 等字段；本任务在末尾追加 `burst_time` 和 `enqueue_time`，并由 `alloc_proc()` 初始化为 0。
+- `ticks` 是内核时钟计数，定义在 `kern/driver/clock.h`；用户态 `gettime_msec()` 返回 `ticks * 10` 毫秒。1 tick = 10 ms。
+- `lab6_set_priority()` 是已有的“设置当前进程优先级”接口；本任务新增的 `lab6_set_burst()` 需要按 `pid` 找到目标进程并设置其预计 burst，二者用途不同。
+
+// 现有可复用接口
+
+```c
+void proc_run(struct proc_struct *proc);
+void schedule(void);
+void wakeup_proc(struct proc_struct *proc);
+void sched_class_proc_tick(struct proc_struct *proc);
+struct proc_struct *find_proc(int pid);
+void local_intr_save(bool intr_flag);
+void local_intr_restore(bool intr_flag);
+void list_init(list_entry_t *list);
+void list_add_before(list_entry_t *listelm, list_entry_t *elm);
+void list_del_init(list_entry_t *listelm);
+bool list_empty(list_entry_t *listelm);
+struct proc_struct *idleproc;
+```
+
+- `idleproc` 不参与普通就绪队列，`sched_class_enqueue()` 已经过滤它；公共链表入队函数仍应对 `idleproc` 做保护。
+- 新进程由 `alloc_proc()` 初始化；`do_fork()` 之后会通过 `wakeup_proc()` 入队。父进程在子进程首次运行前可以修改子进程的 `burst_time`。
+
+[GUARANTEE]
+
+本任务需要新增或修改的主要接口、字段和文件：
+
+```c
+// kern/schedule/sched_common.c
+void sched_list_init(struct run_queue *rq);
+void sched_list_enqueue(struct run_queue *rq, struct proc_struct *proc);
+void sched_list_dequeue(struct run_queue *rq, struct proc_struct *proc);
+
+// kern/schedule/sched_fifo.c
+struct sched_class fifo_sched_class;
+
+// kern/schedule/sched_hrrn.c
+struct sched_class hrrn_sched_class;
+
+// kern/process/proc.h
+uint32_t burst_time;
+size_t enqueue_time;
+int lab6_set_burst(int pid, uint32_t burst);
+```
+
+还需要：
+
+- 在 `kern/process/proc.c` 的 `alloc_proc()` 中初始化 `burst_time` 和 `enqueue_time`，并实现 `lab6_set_burst()`；
+- 在 `libs/unistd.h` 中定义 `SYS_lab6_set_burst`（253），在 `kern/syscall/syscall.c` 中分发，并补齐 `user/libs/syscall.[ch]`、`user/libs/ulib.[ch]` 的封装；
+- 在 `Makefile` 中增加 `SCHED` 变量并传给编译器，默认 `stride`；
+- 在 `default_sched.h` 中声明 `fifo_sched_class`、`hrrn_sched_class`，在 `sched_init()` 中按 `SCHED` 选择；
+- 新增 `user/sched_test.c`，实现 T1、T2 测试；
+- 不修改 RR/Stride 调度类、评分脚本和已有测试程序。
+
+[SPECIFICATION]
+
+## 1. 公共链表操作
+
+**Pre-Condition**：`rq` 非空；入队/出队的 `proc` 有效。FIFO、HRRN 使用 `rq->run_list` 作为就绪队列，不使用 `lab6_run_pool`。
+
+**Post-Condition**：
+
+- `sched_list_init()` 将 `run_list` 初始化为空链表并将 `proc_num` 清零。
+- `sched_list_enqueue()` 忽略 `idleproc`；对非空闲进程，要求它当前不在队列中、`proc->rq == NULL`，将其追加到 `run_list` 队尾，设置 `proc->rq = rq`，记录 `proc->enqueue_time = ticks`，并递增 `proc_num`。
+- `sched_list_dequeue()` 要求进程确实在 `rq` 的队列中，将其从链表摘除并重新初始化节点，清除 `proc->rq`，递减 `proc_num`。
+- 所有操作先保证 `proc->run_link`、`proc->rq`、`rq->proc_num` 三者一致，再允许调用者继续选择或切换。
+
+## 2. FIFO 调度类
+
+**Pre-Condition**：`rq` 已由 `sched_init()` 初始化；挂入的进程状态为 `PROC_RUNNABLE`，`pick_next()` 被调用时队列中可能为空。
+
+**Post-Condition**：
+
+- `fifo_sched_class.name = "FIFO_scheduler"`，五个回调均非空。
+- `init()` 调用 `sched_list_init(rq)`。
+- `enqueue()` 调用 `sched_list_enqueue(rq, proc)`，入队顺序即到达顺序。
+- `dequeue()` 调用 `sched_list_dequeue(rq, proc)`。
+- `pick_next()` 在队列为空时返回 `NULL`；否则返回队首进程，**不摘链**，由通用 `schedule()` 负责出队。
+- `proc_tick()` 为空操作，不设置 `need_resched`；FIFO 是非抢占式，只有进程退出、阻塞或主动让出时才切换。
+- `init()` 和回调不得使用 `time_slice` 来做时间片抢占。
+
+**Requirements**：队列操作均使用现有调度框架的中断保护或由调用者保证互斥；不得直接遍历 `proc_list`。
+
+## 3. HRRN 调度类
+
+**Pre-Condition**：`rq` 和就绪队列中的每个进程都已完成入队初始化；每个候选进程的 `enqueue_time` 和 `burst_time` 可用。`burst_time` 为预计 CPU 时间，单位为 tick；0 表示未设置。
+
+**Post-Condition**：
+
+- `hrrn_sched_class.name = "HRRN_scheduler"`，五个回调均非空。
+- `init()`、`enqueue()`、`dequeue()` 的队列行为与 FIFO 相同；每次入队更新 `enqueue_time`。
+- `pick_next()` 在队列为空时返回 `NULL`；否则计算每个就绪进程的响应比
+  $$R=\frac{W+S}{S}=\frac{(ticks-\text{enqueue\_time})+S}{S}$$
+  并选择响应比最大的进程，其中 $S$ 为该进程的预计服务时间，`burst_time == 0` 时按 $S=1$ 处理以避免除零。比较时使用 64 位整数的交叉乘法，避免浮点数和溢出；不要直接修改队列中节点的位置，由 `schedule()` 负责 `dequeue`。
+- 若两个进程响应比相同，保留队列中先入队的进程（即按入队顺序打破平局）。
+- `proc_tick()` 为空操作，不设置 `need_resched`；HRRN 也是非抢占式。等待时间由 `enqueue_time` 随入队更新，不能使用进程的创建时间替代本次就绪等待时间。
+
+**Requirements**：`pick_next()` 不摘链、不修改 `burst_time`；不得依赖 `lab6_run_pool`；`proc_tick()` 不得实现 RR 那样递减时间片并触发抢占。
+
+## 4. `lab6_set_burst` 与进程字段
+
+**Pre-Condition**：进程表已初始化；`pid` 是调用者指定的目标进程号。
+
+**Post-Condition**：
+
+- `pid <= 0`、目标不存在、目标是 `idleproc` 或目标已经是 `PROC_ZOMBIE` 时返回 `-E_INVAL`，不修改任何字段。
+- 目标合法时写入 `proc->burst_time = burst` 并返回 0；允许父进程在子进程首次运行前设置其预计 burst。
+- `alloc_proc()` 对新建 PCB 显式初始化 `burst_time = 0` 和 `enqueue_time = 0`；RR 和 Stride 不依赖这两个字段。
+- 新增 `SYS_lab6_set_burst`（253）的用户封装 `lab6_setburst(int pid, uint32_t burst)`，保持原有 `lab6_setpriority()` 不变。
+
+## 5. 编译期调度类选择
+
+**Pre-Condition**：Makefile 提供 `SCHED` 变量；默认值为 `stride`。
+
+**Post-Condition**：
+
+- `SCHED=fifo`、`SCHED=hrrn`、`SCHED=rr`、`SCHED=stride` 分别将 `sched_init()` 绑定到 `fifo_sched_class`、`hrrn_sched_class`、`default_sched_class`、`stride_sched_class`。
+- 未知的 `SCHED` 值必须明确报错，不能静默使用错误算法。
+- 默认 `stride` 下 lab6 原有 RR/Stride 和 `make grade` 行为不变。
+- 更换 `SCHED` 后应清理旧目标文件，或用能够追踪编译配置的方式强制重编译 `sched.c`；报告中说明测试命令。
+
+## 6. T1/T2 测试程序
+
+**Pre-Condition**：系统至少已实现 FIFO、HRRN 和 RR 调度类；用户程序可以通过 `lab6_setburst()` 设置子进程的预计 burst；用户态可通过 `gettime_msec()` 获取毫秒时间。
+
+**Post-Condition**：
+
+- 测试程序 `user/sched_test.c` 至少包含两个场景：
+  - **T1**：4 个作业同时到达，burst 分别为 30、10、5、20 ticks；
+  - **T2**：作业 J0（40 ticks）在 0 tick 到达，J1、J2、J3（各 5 ticks）分别在 10、20、30 ticks 到达；到达时间用控制进程的忙等待和 fork 时机实现。
+- 每个作业输出一行 `[T<case>] job <id> burst <ticks> start <ms> finish <ms>`；控制进程输出 case start 和 all jobs done。
+- 测试程序在启动时校准用户态工作量与毫秒的换算，使作业的实际 CPU 工作量与预计 burst 成比例；父进程设置自身较大的 burst，避免其 wait 循环干扰调度对比。
+- T1 可比较 FIFO、RR、HRRN；T2 的到达控制依赖忙等待，只在非抢占式 FIFO/HRRN 下作正式对比，RR 的 T2 结果不作为结论。
+- 验证时分别运行 `SCHED=fifo`、`SCHED=hrrn`，并从输出计算等待时间、周转时间、完成顺序；默认 `stride` 下复核 `make grade` 为 60/60。
+
+## 7. 验证要求
+
+- `make clean` 后分别构建 `SCHED=fifo`、`SCHED=hrrn`、默认 `stride`，均能编译链接。
+- 运行 FIFO/HRRN 的 T1/T2，确认 FIFO 按到达顺序、HRRN 按响应比选择；同一用例中任务 burst 和到达时间保持一致。
+- 默认 Stride 下运行 `make grade`，确认原有 `[Test RR Scheduler] PASS`、`[Test Stride Scheduler] PASS` 和 `Total Score: 60/60` 不被破坏。
+- 不修改评分脚本、注入脚本或已有测试程序；测试日志不提交到仓库。
+````

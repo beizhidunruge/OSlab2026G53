@@ -28,6 +28,11 @@ static int sys_lab6_set_priority(uint64_t arg[]){
     lab6_set_priority(priority);
     return 0;
 }
+static int sys_lab6_set_burst(uint64_t arg[]){
+    int pid = (int)arg[0];
+    uint32_t burst = (uint32_t)arg[1];
+    return lab6_set_burst(pid, burst);
+}
 static int (*syscalls[])(uint64_t arg[]) = {
     [SYS_exit]              sys_exit,
     [SYS_fork]              sys_fork,
@@ -40,6 +45,7 @@ static int (*syscalls[])(uint64_t arg[]) = {
     [SYS_pgdir]             sys_pgdir,
     [SYS_gettime]           sys_gettime,
     [SYS_lab6_set_priority]  sys_lab6_set_priority,
+    [SYS_lab6_set_burst]    sys_lab6_set_burst,
 };
 
 #define NUM_SYSCALLS        ((sizeof(syscalls)) / (sizeof(syscalls[0])))
