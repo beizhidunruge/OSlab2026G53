@@ -824,7 +824,7 @@ void sched_init(void); // 将 sched_class 切换为 &stride_sched_class
 
 #### 最终提示词
 
-以下是经过修订后，最终用于生成该功能模块的完整提示词：
+我最终用来生成该功能模块的完整提示词如下：
 
 `````markdown
 [PROMPT]
@@ -1073,53 +1073,53 @@ struct sched_class stride_sched_class;
 #### 提示词设计说明与 AI 生成结果分析
 
 1. **Stride 调度规则的描述与验证**
-   - 提示词在 `BIG_STRIDE 约束`、`stride_enqueue`、`stride_pick_next` 和 `stride_proc_tick` 中分别给出调度规则：定义大常数 `BIG_STRIDE = 0x7FFFFFFF`，每次选择 `lab6_stride` 最小的进程并按 `BIG_STRIDE / lab6_priority` 累加步长；遇到 `lab6_priority == 0` 时步长取 `BIG_STRIDE` 避免除零；入队时保留进程已有 `lab6_stride` 并仅在 `time_slice` 无效或越界时重置为 `rq->max_time_slice`；时钟中断时递减 `time_slice` 并在归零或原本 `<= 0` 时置 `need_resched = 1`。
-   - 对照 AI 在 `kern/schedule/default_sched_stride.c` 生成的结果：`#define BIG_STRIDE 0x7FFFFFFF`、优先级为 0 的分支判断、入队时间片判断、时钟节拍递减和置位逻辑全部准确落地，没有在入队时误清 `lab6_stride`，也没有在时间片未耗尽时误清 `need_resched`。
+   - 我在提示词的 `BIG_STRIDE 约束`、`stride_enqueue`、`stride_pick_next` 和 `stride_proc_tick` 中分别写明了调度规则：定义大常数 `BIG_STRIDE = 0x7FFFFFFF`，每次选择 `lab6_stride` 最小的进程并按 `BIG_STRIDE / lab6_priority` 累加步长；遇到 `lab6_priority == 0` 时步长取 `BIG_STRIDE` 避免除零；入队时保留进程已有 `lab6_stride`，只在 `time_slice` 无效或越界时重置为 `rq->max_time_slice`；时钟中断时递减 `time_slice`，减到 0 或进入时就 `<= 0` 则置 `need_resched = 1`。
+   - 对照 AI 在 `kern/schedule/default_sched_stride.c` 生成的代码：`#define BIG_STRIDE 0x7FFFFFFF`、优先级为 0 的分支判断、入队时间片判断、时钟节拍递减和置位逻辑都按要求写出来了，没有在入队时误清 `lab6_stride`，也没有在时间片未耗尽时误清 `need_resched`。
 
 2. **运行队列数据结构的描述与验证**
-   - 提示词在 `[RELY]` 中给出 `struct run_queue`、`struct proc_struct` 与 `libs/skew_heap.h` 的真实定义，并点明 `skew_heap_merge` 使用 `comp(a, b) == -1` 的约定；在 `[SPECIFICATION]` 中要求使用 `rq->lab6_run_pool` 作为斜堆头指针，入队调用 `skew_heap_insert`、出队调用 `skew_heap_remove`，同步维护 `proc->rq` 和 `rq->proc_num`，同时明确斜堆模式下不对 `proc->run_link` 做链表操作或断言。
-   - 对照生成结果：`stride_init`、`stride_enqueue`、`stride_dequeue` 和 `stride_pick_next` 均正确维护了 `rq->lab6_run_pool`、`proc->rq` 和 `rq->proc_num`，`stride_dequeue` 先通过 `assert(proc->rq == rq && rq->proc_num > 0)` 校验再移除节点并置 `proc->rq = NULL`，且全程没有混用 `run_link`。
+   - 我在 `[RELY]` 中贴出了 `struct run_queue`、`struct proc_struct` 与 `libs/skew_heap.h` 的真实定义，并特别注明 `skew_heap_merge` 内部用的是 `comp(a, b) == -1`；在 `[SPECIFICATION]` 中要求使用 `rq->lab6_run_pool` 作为斜堆头指针，入队调用 `skew_heap_insert`、出队调用 `skew_heap_remove`，同步维护 `proc->rq` 和 `rq->proc_num`，同时明确斜堆模式下不对 `proc->run_link` 做链表操作或断言。
+   - 对照生成的代码：`stride_init`、`stride_enqueue`、`stride_dequeue` 和 `stride_pick_next` 都正确维护了 `rq->lab6_run_pool`、`proc->rq` 和 `rq->proc_num`，`stride_dequeue` 先通过 `assert(proc->rq == rq && rq->proc_num > 0)` 校验再移除节点并置 `proc->rq = NULL`，全程也没有混用 `run_link`。
 
 3. **stride 溢出处理的描述与验证**
-   - 提示词依据 $\text{STRIDE}_{\max} - \text{STRIDE}_{\min} \le \text{PASS}_{\max} \le \text{BIG\_STRIDE}$，限定 `BIG_STRIDE` 为 `0x7FFFFFFF`，并在 `proc_stride_comp_f` 中规定将无符号 32 位差值以 `int32_t` 解释后严格返回 `1`、`0`、`-1`，禁止直接返回差值。
-   - 对照生成结果：AI 生成了 `int32_t diff = (int32_t)(p->lab6_stride - q->lab6_stride);` 并按 `diff > 0`、`diff == 0`、`else` 分别返回 `1`、`0`、`-1`，既正确处理了 32 位无符号回绕溢出，也满足了 `skew_heap_merge` 对 `-1` 返回值的严格要求。
+   - 我在提示词中根据 $\text{STRIDE}_{\max} - \text{STRIDE}_{\min} \le \text{PASS}_{\max} \le \text{BIG\_STRIDE}$，限定 `BIG_STRIDE` 为 `0x7FFFFFFF`，并在 `proc_stride_comp_f` 中要求将无符号 32 位差值以 `int32_t` 解释后严格返回 `1`、`0`、`-1`，不能直接返回差值。
+   - 对照生成的代码：AI 写出了 `int32_t diff = (int32_t)(p->lab6_stride - q->lab6_stride);` 并按 `diff > 0`、`diff == 0`、`else` 分别返回 `1`、`0`、`-1`，既处理了 32 位无符号回绕溢出，也满足了 `skew_heap_merge` 对 `-1` 返回值的要求。
 
 4. **调度框架接口的描述与验证**
-   - 提示词在 `[GUARANTEE]` 中给出 6 个 `static` 函数和全局 `stride_sched_class` 的精确签名，以及 `sched_init()` 的切换要求；在规格中进一步界定接口边界：`stride_pick_next` 空队列返回 `NULL` 且不负责出队，`stride_proc_tick` 不修改运行队列也不断言 `proc->rq`，`stride_sched_class.name` 必须为 `"stride_scheduler"`。
-   - 对照生成结果：`default_sched_stride.c` 保留了原有的 `#include` 与 `//lab6 function3 YOUR CODE` 标记，五个接口函数与全局 `stride_sched_class` 完全匹配框架要求；`sched.c` 仅改动了 `sched_init()` 中绑定 `sched_class = &stride_sched_class;` 的一行，没有误改其他函数。
+   - 我在 `[GUARANTEE]` 中给出了 6 个 `static` 函数和全局 `stride_sched_class` 的函数签名，以及 `sched_init()` 的切换要求；在规格中进一步明确了接口边界：`stride_pick_next` 空队列返回 `NULL` 且不负责出队，`stride_proc_tick` 不修改运行队列也不断言 `proc->rq`，`stride_sched_class.name` 设为 `"stride_scheduler"`。
+   - 对照生成的代码：`default_sched_stride.c` 保留了原有的 `#include` 与 `//lab6 function3` 注释标记（我已将 `YOUR CODE` 替换为学号 `2412604`），五个接口函数和全局 `stride_sched_class` 都符合框架要求；`sched.c` 也只改动了 `sched_init()` 中绑定 `sched_class = &stride_sched_class;` 的一行，没有误改其他函数。
 
 #### 实现迭代过程
 
-本模块在提示词完善与代码生成阶段共经历了 2 次调整，过程如下：
+这个模块在写提示词和让 AI 生成代码的过程中一共改了 2 轮：
 
 ---
 
-##### 第一次迭代：精简提示词中的冗余与潜在断言隐患
+##### 第一轮：修改初版提示词里的多余约束
 
 **遇到的问题：**
-- 问题1：初版提示词在 `stride_init` 中额外写了“当 `rq->max_time_slice <= 0` 时设为 `MAX_TIME_SLICE`”的分支，但 `sched_init()` 在调用 `init` 之前已经设置了 `rq->max_time_slice = MAX_TIME_SLICE`，指导书的 `init` 规格也不包含这一步，属于多余逻辑。
-- 问题2：初版 `stride_enqueue` 后置条件写了“`proc->time_slice` 处于有效范围 `(0, rq->max_time_slice]` 内”，如果 AI 据此在末尾加上 `assert(proc->time_slice > 0)`，当 `rq->max_time_slice` 未预先配置为正数时会触发断言失败。
-- 问题3：初版对不检查 `proc->run_link` 的原因说明偏测试视角，不够贴合系统本身的架构语义。
+- 问题1：我写第一版提示词时，在 `stride_init` 里多写了一条“当 `rq->max_time_slice <= 0` 时设为 `MAX_TIME_SLICE`”的分支，但 `sched_init()` 在调用 `init` 之前已经设置了 `rq->max_time_slice = MAX_TIME_SLICE`，指导书对 `init` 的要求里也没有这一步，属于多余逻辑。
+- 问题2：第一版 `stride_enqueue` 的后置条件我写了“`proc->time_slice` 处于有效范围 `(0, rq->max_time_slice]` 内”，回头看时发现，如果 AI 照着这句话在末尾加上 `assert(proc->time_slice > 0)`，当 `rq->max_time_slice` 未预先配置为正数时会触发断言失败。
+- 问题3：第一版在解释为什么不检查 `proc->run_link` 时写得太偏测试用例，不像在描述调度器本身的实现逻辑。
 
 **问题解决策略：**
 - 针对问题1：删去 `stride_init` 的多余分支，只保留初始化 `run_list`、`lab6_run_pool = NULL` 和 `proc_num = 0`。
-- 针对问题2：将 `stride_enqueue` 的时间片后置条件改为“按运行队列的 `rq->max_time_slice` 完成调整（剩余时间片无效或超过上限时重置为 `rq->max_time_slice`，否则保持原值）”。
-- 针对问题3：改为直接说明“采用斜堆组织运行队列时，不对 `proc->run_link` 执行链表操作或断言”。
+- 针对问题2：把 `stride_enqueue` 的时间片后置条件改成“按运行队列的 `rq->max_time_slice` 完成调整（剩余时间片无效或超过上限时重置为 `rq->max_time_slice`，否则保持原值）”。
+- 针对问题3：改成直接说明“采用斜堆组织运行队列时，不对 `proc->run_link` 执行链表操作或断言”。
 
 ---
 
-##### 第二次迭代：生成代码与静态审查
+##### 第二轮：生成代码与检查测试
 
-使用修订后的提示词让 AI 直接修改项目文件，没有在模块三本身遇到编译或逻辑 bug。
+改完提示词后，我让 AI 直接修改项目文件，模块三本身没有出现编译错误或逻辑 bug。
 
 **最终结果：**
-- ✅ `kern/schedule/default_sched_stride.c` 一次生成完成，单独编译 `obj/kern/schedule/default_sched_stride.o` 通过。
-- ✅ 逐函数核对 `proc_stride_comp_f`、`stride_init`、`stride_enqueue`、`stride_dequeue`、`stride_pick_next`、`stride_proc_tick` 与 `stride_sched_class`，均符合规格与指导书要求。
-- ✅ 合并模块一、模块二后，直接在主仓库运行 `user/priority.c` 输出 `sched result: 1 1 2 2 3`（各优先级进程累计执行次数大致符合优先级比例），`make grade` 获得 `60/60` 满分。
+- ✅ `kern/schedule/default_sched_stride.c` 一次生成完成，我先单独编译了 `obj/kern/schedule/default_sched_stride.o`，编译通过。
+- ✅ 我逐个函数检查了 `proc_stride_comp_f`、`stride_init`、`stride_enqueue`、`stride_dequeue`、`stride_pick_next`、`stride_proc_tick` 与 `stride_sched_class`，都符合规格和指导书要求。
+- ✅ 等组员把模块一、模块二的代码合并后，我运行 `user/priority.c` 输出了 `sched result: 1 1 2 2 3`（各优先级进程累计执行次数大致符合优先级比例），`make grade` 获得 `60/60` 满分。
 
-**关键改进点总结：**
-1. 在 `[RELY]` 中显式写出了 `libs/skew_heap.h` 中 `comp(a, b) == -1` 的判断方式，提前避免了比较函数直接返回差值导致斜堆失序的问题。
-2. 在 `[SPECIFICATION]` 中把 `stride_enqueue` 不重置 `lab6_stride`、`stride_pick_next` 不出队、`stride_proc_tick` 不检查 `proc->rq` 这些跨函数边界说清楚，保证生成的模块能一次通过静态核查。
+**这一轮下来总结的两点经验：**
+1. 在 `[RELY]` 中显式写明 `libs/skew_heap.h` 中是按 `comp(a, b) == -1` 判断的，提前避免了比较函数直接返回差值导致斜堆排序出错的问题。
+2. 在 `[SPECIFICATION]` 中把 `stride_enqueue` 不重置 `lab6_stride`、`stride_pick_next` 不出队、`stride_proc_tick` 不检查 `proc->rq` 这些跨函数边界说清楚，生成的代码基本不用返工。
 
 ---
 
@@ -1164,11 +1164,13 @@ $$\frac{m_i}{m_j} \approx \frac{p_i}{p_j}$$
 
 ---
 
-### Challenge 1：FIFO 与 HRRN 调度算法
+### Challenge 1：实现其他基本调度算法
+
+#### 1. FIFO 与 HRRN 调度算法
 
 **负责人：** 2412591-贺翰林
 
-#### 设计目标与算法思路
+##### 设计目标与算法思路
 
 本部分是Challenge 1：在 lab6 已有的 `struct sched_class` 框架上实现 **FIFO（先来先服务）** 和 **HRRN（最高响应比优先）** 两个非抢占式调度算法，并用可重复的测试比较它们与 RR 在等待时间、周转时间和完成顺序上的差异。
 
@@ -1189,7 +1191,7 @@ $$
 
 其中 $W$ 是进程本次在就绪队列中的等待时间，$S$ 是预计服务时间（burst）。HRRN 总是选择响应比最高的进程；短作业的 $R$ 增长更快，但长作业的等待时间增加后 $R$ 也会上升，因此在有限作业集合中不会无限饥饿。实现上使用 `W = ticks - enqueue_time`，每轮扫描就绪链表；比较 `(W_a + S_a) / S_a` 与 `(W_b + S_b) / S_b` 时转化为 64 位整数交叉相乘，避免浮点误差和中间溢出；响应比相等时按队列中先入队的进程优先。
 
-#### 数据结构与代码实现
+##### 数据结构与代码实现
 
 本部分新增或修改的主要内容如下：
 
@@ -1264,7 +1266,7 @@ make build-sched_test SCHED=hrrn
 
 然后运行 QEMU 中的 `user/sched_test.c`。更换 `SCHED` 时先清理旧目标文件，避免 `sched.o` 仍使用上一次的编译宏；默认 `stride` 下的 `make grade` 不受该选项影响。
 
-#### 规格和提示词的写法
+##### 规格和提示词的写法
 
 本部分的提示词采用与模块一相同的四段式结构，但范围限定在 Challenge 1 的两个算法和最小测试支持上。写提示词前核对了以下工程事实：
 
@@ -1281,7 +1283,7 @@ make build-sched_test SCHED=hrrn
 - `[GUARANTEE]`：列出 `sched_list_*`、`fifo_sched_class`、`hrrn_sched_class`、`burst_time`/`enqueue_time`、`lab6_set_burst`、系统调用和测试程序。
 - `[SPECIFICATION]`：分别规定公共队列不变量、FIFO 的到达顺序、HRRN 的响应比公式和并列/零 burst/溢出处理、`lab6_set_burst` 的校验、`SCHED` 选择规则以及 T1/T2 的测试场景和验证命令。
 
-#### 最终提示词
+##### 最终提示词
 
 本部分最终采用的提示词：
 
@@ -1470,7 +1472,7 @@ int lab6_set_burst(int pid, uint32_t burst);
 - 不修改评分脚本、注入脚本或已有测试程序；测试日志不提交到仓库。
 ````
 
-#### 测试用例与结果
+##### 测试用例与结果
 
 测试程序为 `user/sched_test.c`。它在运行开始时先校准用户态循环工作量与毫秒的换算，使每个作业的实际工作量与其预计 burst 成比例；父进程设置自己较大的 `burst_time`，避免它的 `wait` 循环影响作业对比。测试中的时间均由用户态 `gettime_msec()` 测量，单位为毫秒（1 tick = 10 ms）。下表中的等待时间按 `start - arrival` 计算（即首次响应时间），周转时间按 `finish - arrival` 计算，完成顺序按 `finish` 排序。
 
@@ -1508,7 +1510,7 @@ T2 说明：
 
 修改完成后，在默认 `stride` 下重新执行 `make clean`、`make -j4` 和 `make grade`，结果为 `[Test RR Scheduler] PASS`、`[Test Stride Scheduler] PASS`、`check output: OK`、`Total Score: 60/60`；新增的 FIFO/HRRN 程序没有破坏原有 lab6 回归测试。
 
-#### 实现中的问题与修正
+##### 实现中的问题与修正
 
 1. **无法从用户态设置另一个进程的预计 burst**：`lab6_set_priority()` 只能修改当前进程，而 HRRN 要求在子进程首次运行前就获得其预期服务时间。修正：增加 `SYS_lab6_set_burst`（253）和 `lab6_setburst(pid, burst)` 用户封装，由测试父进程在 `fork()` 后设置子进程的 `burst_time`；子进程不依赖 RR/Stride 字段。对非法 pid、idleproc 和僵尸进程返回 `-E_INVAL`。
 2. **非抢占语义的实现**：如果直接复用 RR 的 `proc_tick()`（递减 `time_slice` 并在耗尽时设置 `need_resched`），FIFO/HRRN 会变成时间片轮转。修正：两个调度类的 `proc_tick()` 都是空操作，只有进程退出、阻塞或主动让出时才通过通用 `schedule()` 切换。
@@ -1516,7 +1518,7 @@ T2 说明：
 4. **调度类切换的构建配置**：Makefile 的 `SCHED` 宏改变后，若 `sched.c` 没有重新编译，会继续使用上一次的调度类。修正：测试前执行 `make clean`，并在报告中明确测试命令；`SCHED` 的默认值保持 `stride`，确保原有 `make grade` 仍通过。
 5. **T2 在 RR 下无法保持到达控制**：控制进程在忙等待期间可能被 RR 抢占，短作业会提前运行，导致 T2 的“到达时间”失去控制。修正：报告明确 T2 只对非抢占的 FIFO/HRRN 做正式比较，T1 用于比较 FIFO、RR、HRRN。
 
-#### 适用范围与小结
+##### 适用范围与小结
 
 - **FIFO** 实现简单、到达顺序公平，在作业长度相近或强调先来后到的场景下容易理解；但对短作业不利，长作业在前会造成明显的护航效应，短作业等待时间和平均周转时间大。对有限作业集合不会饥饿，但响应时间可能很差。
 - **HRRN** 在非抢占算法中兼顾了短作业和等待时间，短作业获得更高响应比，长作业等待越久响应比越高，能缓解 SJF 可能造成的长作业饥饿；但需要预计服务时间（实际系统中通常来自历史运行时间的指数平滑或用户提示），预测偏差会影响选择，且每次选择需要扫描队列，复杂度为 O(n)。它更适合可以估计执行时间的批处理型作业。
@@ -1525,11 +1527,9 @@ T2 说明：
 
 ---
 
-### Challenge 1：非抢占式与抢占式静态优先级调度
+#### 2. 非抢占式静态优先级调度
 
 **负责人：** 2412604-刘泽民
-
-#### 算法一：非抢占式静态优先级调度
 
 ##### 模块功能描述
 
@@ -1556,7 +1556,7 @@ int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf); // 子
 
 **功能说明与核心函数实现思路：**
 
-在 `kern/schedule/default_sched_priority_np.c` 中实现非抢占式静态优先级调度算法，按原始框架的 `default_sched_*.c` 习惯命名，通过 `default_sched.h` 对外声明 `priority_np_sched_class`，并在 `sched_init()` 中接入统一的 `SCHED=` 切换分支（默认保持 `stride`，指定 `SCHED=priority` 时切换到 `&priority_np_sched_class`）。
+我在 `kern/schedule/default_sched_priority_np.c` 中实现非抢占式静态优先级调度算法，在 `default_sched.h` 中对外声明 `priority_np_sched_class`，并在 `sched_init()` 中接入统一的 `SCHED=` 切换分支（默认保持 `stride`，指定 `SCHED=priority` 时切换到 `&priority_np_sched_class`）。
 
 沿用 Lab 6 的优先级约定：`lab6_priority` 数值越大表示优先级越高；进程一旦创建并设定优先级，在运行期间调度器不会动态修改它的优先级。
 
@@ -1575,11 +1575,11 @@ int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf); // 子
 
 ##### 最终提示词
 
-以下是实现非抢占式静态优先级调度器及 4 个定量测试用例的核心提示词（按 Lab 6 原始框架风格整理）：
+我用来生成非抢占式静态优先级调度器和 4 个定量测试用例的提示词如下：
 
 `````markdown
 [PROMPT]
-**任务**：在 ucore Lab 6 代码库中实现非抢占式静态优先级调度算法，并设计 4 个独立自包含的用户态定量测试程序，代码风格与命名习惯与 Lab 6 最初未修改的框架保持一致：
+**任务**：在 ucore Lab 6 代码库中实现非抢占式静态优先级调度算法，并编写 4 个独立自包含的用户态定量测试程序，文件命名和代码格式与现有 `kern/schedule/` 和 `user/` 保持一致：
 1. 新建 `kern/schedule/default_sched_priority_np.c`，实现非抢占式静态优先级调度类 `priority_np_sched_class`（`.name = "priority_np_scheduler"`）。
 2. 修改 `kern/schedule/default_sched.h`，增加 `extern struct sched_class priority_np_sched_class;`。
 3. 修改 `kern/schedule/sched.c` 的 `sched_init()`，增加 `#if defined(SCHED_PRIO_NP) / #elif defined(SCHED_RR) / #else` 宏切换，默认仍为 `&stride_sched_class`。
@@ -1611,15 +1611,17 @@ struct sched_class priority_np_sched_class;
 
 ##### 实现迭代过程
 
-本部分借助 `oslab` 中的 Claude Code 完成了 3 轮迭代：
+这部分代码我借助 Claude Code 改了 3 轮：
 
-- **第一次迭代（功能实现与初版验证）**：实现了非抢占式静态优先级调度器与 4 组定量测试程序，并在隔离副本中提前验证了排序顺序、非抢占特征、护航效应与低优先级饥饿现象。
-- **第二次迭代**：初版将内核文件命名为 `sched_prio_np.c`，并在 `user/libs/` 下新增了测试专用头文件 `sched_bench.h`。为了和 Lab 6 最初未修改的框架习惯保持一致，第二轮把调度器文件重命名为 `kern/schedule/default_sched_priority_np.c`、内部函数统一命名为 `priority_np_*`，同时删除 `user/libs/sched_bench.h`，让 4 个测试文件各自独立自包含、仅引用 `<ulib.h>`/`<stdio.h>`/`<string.h>`/`<stdlib.h>`，与 `user/priority.c`、`user/matrix.c` 风格统一。
-- **第三次迭代（主仓库合入模块一、模块二后实测验证）**：在模块一（`alloc_proc`、`interrupt_handler`、`schedule()`）和模块二（`default_sched.c`）合并到主仓库后，直接在主仓库执行 `make grade` 获得 `60/60` 满分（验证 `do_fork()` 优先级继承及宏切换对原有测试无回归影响），并直接对主仓库中已有的 `PRIO_NP`、`Stride`、`RR` 三种调度器运行全部 4 组 QEMU 定量测试，结果全部无报错、无内存泄漏通过。
+- **第一轮（写出初版并初步验证）**：先让 AI 写出了非抢占式静态优先级调度器和 4 组定量测试程序，跑了一遍确认高优先级优先、非抢占不打断、长短混合护航效应和低优先级饥饿这几个现象都能测出来。
+- **第二轮（统一文件命名与测试代码结构）**：回头看第一版生成的文件时，发现 AI 把内核文件叫成了 `sched_prio_np.c`，还在 `user/libs/` 下多建了一个 `sched_bench.h`。为了和 `kern/schedule/default_sched*.c` 以及 `user/priority.c`、`user/matrix.c` 的结构一致，我让 AI 把内核文件重命名为 `kern/schedule/default_sched_priority_np.c`，内部函数统一叫 `priority_np_*`，同时删掉 `user/libs/sched_bench.h`，让 4 个测试文件各自独立、只引入 `<ulib.h>`/`<stdio.h>`/`<string.h>`/`<stdlib.h>`。
+- **第三轮（合入组员代码并统一 `SCHED=` 切换后实测）**：等组员把模块一、模块二以及 `Makefile` 里统一的 `SCHED=` 切换方式合进仓库后，我合并代码并把非抢占式优先级切到了 `SCHED=priority`。接着跑了 `make grade` 拿到 `60/60` 满分（确认 `do_fork()` 里的优先级继承没有破坏原有测试），又分别在 `PRIO_NP`、`Stride`、`RR` 下把 4 组 QEMU 定量测试全跑了一遍，全部正常退出且通过内存检查。
 
 ---
 
-#### 算法二：抢占式静态优先级调度
+#### 3. 抢占式静态优先级调度
+
+**负责人：** 2412604-刘泽民
 
 ##### 模块功能描述
 
@@ -1666,11 +1668,11 @@ void sched_init(void); // 通过统一 SCHED=priority_preempt 切换调度类，
 
 ##### 最终提示词
 
-以下是实现抢占式静态优先级调度器的完整提示词：
+我用来生成抢占式静态优先级调度器的提示词如下：
 
 `````markdown
 [PROMPT]
-**任务**：在 ucore Lab 6 代码库中实现抢占式静态优先级调度算法，保持代码风格、命名和习惯与 Lab 6 原始框架及 `kern/schedule/default_sched_priority_np.c` 完全一致：
+**任务**：在 ucore Lab 6 代码库中实现抢占式静态优先级调度算法，沿用 `kern/schedule/default_sched_priority_np.c` 的队列结构、函数命名和代码格式：
 1. 新建 `kern/schedule/default_sched_priority_p.c`，实现 `priority_p_sched_class`（`.name = "priority_p_scheduler"`）。
 2. 修改 `kern/schedule/default_sched.h`，增加 `extern struct sched_class priority_p_sched_class;`。
 3. 修改 `kern/schedule/sched.c` 的 `sched_init()`，增加 `#elif defined(SCHED_PRIO_P)` 绑定 `&priority_p_sched_class`，默认仍为 `&stride_sched_class`。
@@ -1696,13 +1698,13 @@ struct sched_class priority_p_sched_class;
 
 ##### 实现迭代过程
 
-本部分在模块一、模块二合并完成后，借助 `oslab` 中的 Claude Code 一次完成编写与对齐：
-- 代码直接遵循 Lab 6 原始框架和 `default_sched_priority_np.c` 的命名与格式习惯；
-- 在主仓库执行 `make grade` 保持 `60/60` 满分，4 组定量测试以 `DEFS='-DSCHED_PRIO_P'` 编译无警告，并在 QEMU 中全部正常退出与通过内存检查。
+这一部分我直接参考前面写好的 `default_sched_priority_np.c` 写了提示词，让 Claude Code 一次生成了 `kern/schedule/default_sched_priority_p.c`，合并组员的 `Makefile` 改动时把切换选项统一改成了 `SCHED=priority_preempt`：
+- 编译运行 4 组定量测试没有告警，在 QEMU 中均正常退出并通过内存检查；
+- 默认 `SCHED=stride` 下重新执行 `make grade` 依然保持 `60/60` 满分。
 
 ---
 
-#### 定量测试用例设计与实测对比分析
+#### 4. 优先级调度定量测试与多算法对比分析
 
 ##### 测试指标与测量方法
 
@@ -1720,7 +1722,7 @@ struct sched_class priority_p_sched_class;
 
 ##### 四个测试用例设计及实测结果
 
-以下数据均在合并模块一、模块二、模块三后的主仓库 `lab6/code` 中，分别以 `SCHED=priority`（非抢占式静态优先级）、`SCHED=priority_preempt`（抢占式静态优先级）、默认 `SCHED=stride`（Stride）、`SCHED=rr`（RR）直接编译并在 QEMU RISC-V 环境下实测得到（待组内合入 FIFO/SJF/HRRN/SRTF 后，可直接在下表继续追加对应行）。
+我在合并完模块一、模块二和模块三后的代码中，分别用 `SCHED=priority`（非抢占式静态优先级）、`SCHED=priority_preempt`（抢占式静态优先级）、默认 `SCHED=stride`（Stride）和 `SCHED=rr`（RR）编译并在 QEMU RISC-V 环境下实测了下面 4 组用例：
 
 ###### 测试 1：`user/sched_prio_order.c`（多优先级排序与同优先级 FIFO）
 
@@ -1781,10 +1783,15 @@ struct sched_class priority_p_sched_class;
 
 ## 五、测试与验证
 
-### Challenge 1（非抢占式与抢占式静态优先级）主仓库实测
+### 编译与运行方式
 
-合并模块一、模块二及成员一的统一 `SCHED` 构建选项后，直接在 `lab6/code` 中通过 `SCHED=` 切换调度类运行 4 组定量测试：
+合并模块一、模块二、模块三及 Challenge 1 代码后，在 `lab6/code` 目录下可以通过 `make build-priority && make qemu` 和 `make grade` 验证默认 Stride 调度器，也可以通过 `SCHED=` 参数切换不同调度算法运行 4 组优先级定量测试：
+
 ```bash
+# 默认 Stride 调度器验证与评分
+make clean && make build-priority && make qemu
+make grade
+
 # 非抢占式静态优先级（PRIO_NP）
 make clean && make SCHED=priority build-sched_prio_order && make qemu
 make clean && make SCHED=priority build-sched_mixed && make qemu
@@ -1797,11 +1804,10 @@ make clean && make SCHED=priority_preempt build-sched_mixed && make qemu
 make clean && make SCHED=priority_preempt build-sched_preempt_cmp && make qemu
 make clean && make SCHED=priority_preempt build-sched_starve && make qemu
 ```
-（默认 `SCHED=stride` 运行 Stride，指定 `SCHED=rr` / `SCHED=fifo` / `SCHED=hrrn` 可切换至其余算法。）全部 4 组测试在 `PRIO_NP`、`PRIO_P`、Stride、RR 下均无警告编译通过，在 QEMU 中正常输出 `all user-mode processes have quit.` 与 `init check memory pass.`，实测数据已汇总至第四节表格中。
 
-### 联调运行与 `make grade` 验证
+（默认 `SCHED=stride` 运行 Stride，指定 `SCHED=rr` / `SCHED=fifo` / `SCHED=hrrn` 可切换至其余算法。）联调时移除了 `print_ticks()` 中 `DEBUG_GRADE` 下 100 tick 的 `EOT` panic，保留 tick 统计输出；否则约 2 秒的 `priority` 测试会提前终止（详见功能模块一的第三次迭代）。
 
-合并模块一、模块二、模块三的代码后，在 `lab6/code` 目录下分别运行 `make build-priority && make qemu` 和 `make grade`。联调时移除了 `print_ticks()` 中 `DEBUG_GRADE` 下 100 tick 的 `EOT` panic，保留 tick 统计输出；否则约 2 秒的 `priority` 测试会提前终止（详见功能模块一的第三次迭代）。
+### 运行结果
 
 #### 1. Stride 调度器运行 `priority`
 
@@ -1886,6 +1892,6 @@ init check memory pass.
 
 ### AI 协作开发的经验
 
-1. **先读真实源码再写 `[RELY]` 非常关键**：比如这次去读了 `libs/skew_heap.h` 才发现 `skew_heap_merge()` 里写死的是 `comp(a, b) == -1` 而不是 `< 0`。如果只凭印象写“返回负数表示小于”，AI 很可能会直接 `return diff;`，导致斜堆排序出错且很难一眼看出来。
-2. **提示词要围绕真实系统语义来写，避免把多余假设塞进规格**：第一次起草提示词时在 `stride_init` 里多加了 `max_time_slice <= 0` 的兜底，也在 `stride_enqueue` 里把时间片范围写得过死，复核时发现这既不符合指导书原本的职责划分，还可能诱发 AI 加上不必要的断言。把规格收回到系统本身的真实行为后，生成的实现更简洁，也一次通过了核查。
-3. **不能只看单个模块的生成结果，还要核对跨模块衔接**：模块三代码本身检查完没有问题，但在查看 `kern/schedule/sched.c` 时顺带发现 `schedule()` 还是 Lab 4 的旧实现。让 AI 改完局部文件后，还是需要人去核对整个调用链是否接通。
+1. **先读真实源码再写 `[RELY]` 非常关键**：比如这次在写模块三提示词前，我去读了 `libs/skew_heap.h` 才发现 `skew_heap_merge()` 里写死的是 `comp(a, b) == -1` 而不是 `< 0`。如果只凭印象写“返回负数表示小于”，AI 很可能会直接 `return diff;`，导致斜堆排序出错且很难一眼看出来。
+2. **提示词要围绕真实系统语义来写，避免把多余假设塞进规格**：我写第一版模块三提示词时，在 `stride_init` 里多加了 `max_time_slice <= 0` 的兜底，也在 `stride_enqueue` 里把时间片范围写得过死，回头检查时发现这既不符合指导书原本的职责划分，还可能让 AI 加上不必要的断言。把规格收回到系统本身的真实行为后，生成的实现更简洁，也一次就过了检查。
+3. **不能只看单个模块的生成结果，还要核对跨模块衔接**：模块三代码本身检查完没有问题，但我看 `kern/schedule/sched.c` 时顺带发现 `schedule()` 还是 Lab 4 的旧实现。让 AI 改完局部文件后，还是需要自己去核对整个调用链是否接通。
