@@ -533,6 +533,7 @@ do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
         return ret;
     }
     proc->parent = current;
+    proc->lab6_priority = current->lab6_priority;
     if ((ret = setup_kstack(proc)) != 0) {
         goto bad_proc;
     }

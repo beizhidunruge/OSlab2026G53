@@ -1,5 +1,5 @@
 PROJ	:= lab6
-# Scheduler class selected at build time: stride (default), rr, fifo, hrrn
+# Scheduler class selected at build time: stride (default), rr, fifo, hrrn, priority, priority_preempt
 SCHED	?= stride
 EMPTY	:=
 SPACE	:= $(EMPTY) $(EMPTY)

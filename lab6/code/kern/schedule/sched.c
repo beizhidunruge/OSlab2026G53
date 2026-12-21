@@ -64,6 +64,10 @@ void sched_init(void)
         sched_class = &fifo_sched_class;
     } else if (strcmp(sched_name, "hrrn") == 0) {
         sched_class = &hrrn_sched_class;
+    } else if (strcmp(sched_name, "priority") == 0) {
+        sched_class = &priority_np_sched_class;
+    } else if (strcmp(sched_name, "priority_preempt") == 0) {
+        sched_class = &priority_p_sched_class;
     } else if (strcmp(sched_name, "rr") == 0) {
         sched_class = &default_sched_class;
     } else if (strcmp(sched_name, "stride") == 0) {
