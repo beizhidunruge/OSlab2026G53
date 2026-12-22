@@ -33,7 +33,15 @@ static int sys_lab6_set_burst(uint64_t arg[]){
     uint32_t burst = (uint32_t)arg[1];
     return lab6_set_burst(pid, burst);
 }
+#include <sched_jobs.h>
+
+static int sys_lab6_job_ready(uint64_t arg[])
+{
+    return sched_job_ready(arg[0], arg[1], arg[2], arg[3], arg[4]);
+}
+
 static int (*syscalls[])(uint64_t arg[]) = {
+    [SYS_lab6_job_ready] = sys_lab6_job_ready,
     [SYS_exit]              sys_exit,
     [SYS_fork]              sys_fork,
     [SYS_wait]              sys_wait,

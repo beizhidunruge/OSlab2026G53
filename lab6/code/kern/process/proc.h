@@ -65,6 +65,8 @@ struct proc_struct
     skew_heap_entry_t lab6_run_pool;        // For lab6 only: the entry in the run pool
     uint32_t lab6_stride;                   // For lab6 only: the current stride of the process
     uint32_t lab6_priority;                 // For lab6 only: the priority of process, set by lab6_set_priority(uint32_t)
+    uint32_t job_id, remaining_time;
+    size_t arrival_time, first_run_time, waiting_time, cpu_ticks;
     uint32_t burst_time;                    // For Challenge 1 (HRRN): expected CPU burst in ticks
     size_t enqueue_time;                    // For Challenge 1 (HRRN): tick when last enqueued
 };

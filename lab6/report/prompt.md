@@ -310,6 +310,72 @@ void schedule(void);                          // 改为基于 sched_class 框架
 
 ---
 
+## 功能模块二：Round Robin 调度算法
+
+**负责人：** 2414034-丁欣怡
+
+`````markdown
+[PROMPT]
+
+**任务**：在 ucore Lab 6 中实现单核时间片轮转调度器。就绪进程按入队顺序获得 CPU。进程用完时间片后，若仍可运行，由调度框架将它放回队尾。
+
+**操作要求**：先核对 sched_class 的回调签名、schedule 的调用顺序和评分程序的初始化方式。仅在 default_sched.c 的 lab6 function2 标记处补全实现，将 YOUR CODE 替换为 2414034。保留头文件、通用调度流程、默认策略选择和评分程序。五个回调均为 static，使用指定成员初始化唯一的全局调度类。
+
+**输出要求**：直接修改源文件，说明每个回调改变了哪些字段。分别报告编译、RR 单项、QEMU 轮转和完整评分结果。若某项依赖尚未合入，记录阻塞位置和已完成的测试范围。
+
+[RELY]
+
+```c
+#define MAX_TIME_SLICE 5
+extern struct proc_struct *idleproc;
+extern struct sched_class default_sched_class;
+```
+
+- run_queue 的 run_list 是双向循环链表哨兵，proc_num 只统计已入队进程，max_time_slice 为本队列的时间片上限。
+- 进程使用 run_link 加入就绪队列。list_link 属于全局进程表，不能用于 RR 入队。未入队进程满足 rq == NULL 且 run_link 自环。
+- 可使用 list_init、list_empty、list_next、list_add_before、list_del_init、le2proc 和 assert。调用者负责临界区保护、判断进程状态及实际上下文切换。
+- schedule 依次执行当前进程回队、pick_next、dequeue。时钟中断通过 proc_tick 通知策略，返回用户态前由框架检查 need_resched。
+
+[GUARANTEE]
+
+```c
+static void RR_init(struct run_queue *rq);
+static void RR_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void RR_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *RR_pick_next(struct run_queue *rq);
+static void RR_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+struct sched_class default_sched_class;
+```
+
+[SPECIFICATION]
+
+### 1. 初始化与队列不变量
+
+RR_init 建立空哨兵并清零 proc_num。保留调用者给出的正上限，若上限非正则使用 MAX_TIME_SLICE。评分器传入全零队列时也必须得到有效上限。
+
+每次入队或出队完成后，proc_num 等于从哨兵可达的进程节点数。已入队进程的 rq 指向该队列，出队进程的 rq 为空且节点自环。所有队列操作均为 O(1)，不遍历全局进程表。
+
+### 2. 五个回调的行为
+
+- RR_enqueue 遇到 idleproc 直接返回。先断言所属队列为空且节点未挂链，再用 list_add_before 将节点插到哨兵之前，设置 rq 并将计数加一。只有 time_slice <= 0 或 time_slice > max_time_slice 才补满时间片。
+- RR_pick_next 遇到空队列返回 NULL。否则取哨兵的后继，用 le2proc 和 run_link 得到 PCB。连续调用两次应返回同一候选，队列和时间片保持不变。
+- RR_dequeue 在修改链表前检查所属队列、节点状态和非零计数。用 list_del_init 摘链，清空 rq，计数减一，保留时间片余量。
+- RR_proc_tick 对正余量减一，耗尽时置 need_resched。余量为零时不得继续递减，余量仍为正时不得清除已有调度请求。回调内不得入队或直接调用 schedule。
+- 将 RR_init 和以上四个回调绑定到 default_sched_class，名称严格为 "RR_scheduler"。
+
+### 3. 验收用例
+
+| 初始条件与操作 | 可观察结果 |
+| --- | --- |
+| 初始化全零队列，再调用 pick_next | 上限为 5，计数为 0，返回 NULL |
+| 按 A、B、C 入队，连续查看两次，再摘出 A | 两次均选 A，摘出后队首为 B，计数为 2 |
+| A 剩余 2 tick 时阻塞，唤醒后重新入队 | 顺序为 B、C、A，A 仍剩 2 tick |
+| A 余量为 1，连续调用两次 proc_tick | 两次结束时余量均为 0，need_resched 已置位 |
+| 重复入队同一节点 | 在修改链表之前触发断言，单独验证此负例 |
+
+在独立测试配置下分别使用 1、5、10 tick，固定三个同优先级进程的工作量。记录前六次调入的时刻、PID 和子任务之间的直接切换次数。恢复默认配置后复跑 make grade。
+`````
+
 ## 功能模块三：Stride Scheduling 调度算法
 
 **负责人：** 2412604-刘泽民
@@ -748,3 +814,156 @@ int lab6_set_burst(int pid, uint32_t burst);
 - 默认 Stride 下运行 `make grade`，确认原有 `[Test RR Scheduler] PASS`、`[Test Stride Scheduler] PASS` 和 `Total Score: 60/60` 不被破坏。
 - 不修改评分脚本、注入脚本或已有测试程序；测试日志不提交到仓库。
 ````
+
+## Challenge 1：SJF、SRTF 与任务同步实验
+
+**负责人：** 2414034-丁欣怡
+
+`````markdown
+[PROMPT]
+
+**任务**：实现非抢占式短作业优先 SJF 和抢占式最短剩余时间优先 SRTF。设计可重复的 T3、T4 实验，分别检验同时到达时的选择顺序，以及短作业错峰到达时的抢占行为。
+
+**操作要求**：在 sched_sjf.c 和 sched_srtf.c 中分别定义调度类。复用现有 SCHED 选择机制、公共链表和 burst_time 字段。将登记、唤醒与统计集中在 sched_jobs.c，用户程序 schedtest 读取 sched_case_34 提供的只读任务数组。保留默认 Stride、原有策略、253 号 set_burst、255 号 set_priority 和全部评分程序。
+
+**输出要求**：直接完成可编译的内核与用户态代码。说明登记、就绪、首次运行、抢占和退出各阶段的状态变化。给出每种组合的实测数据、计算方法及异常测试结果，明确区分预测值与实际 CPU 时间。
+
+[RELY]
+
+```c
+void sched_list_init(struct run_queue *rq);
+void sched_list_enqueue(struct run_queue *rq, struct proc_struct *proc);
+void sched_list_dequeue(struct run_queue *rq, struct proc_struct *proc);
+void wakeup_proc(struct proc_struct *proc);
+void schedule(void);
+extern volatile size_t ticks;
+```
+
+- 公共链表负责队尾插入、摘链、rq 归属及 proc_num 计数。框架选中候选后统一摘链。
+- PCB 已有 burst_time、enqueue_time、lab6_priority 和 need_resched。新增 job_id、remaining_time、arrival_time、first_run_time、waiting_time 与 cpu_ticks，时间戳使用 size_t。第 0 tick 有效，未设置时间戳使用 (size_t)-1。
+- 系统调用从 a1 至 a5 传递五个标量。单核临界区使用 local_intr_save 和 local_intr_restore，等待状态包含 WT_INTERRUPTED。用户程序可调用 fork、waitpid、kill 和 exit。
+
+[GUARANTEE]
+
+```c
+int lab6_job_ready(uint32_t id, uint32_t count, uint32_t delay,
+                   uint32_t burst, uint32_t priority);
+int sys_lab6_job_ready(uint32_t id, uint32_t count, uint32_t delay,
+                       uint32_t burst, uint32_t priority);
+int sched_job_ready(uint32_t id, uint32_t count, uint32_t delay,
+                    uint32_t burst, uint32_t priority);
+void sched_jobs_tick(size_t now);
+void sched_job_switch(struct proc_struct *prev, struct proc_struct *next);
+void sched_job_exit(struct proc_struct *p, int status);
+const struct sched_job *sched_case_34(unsigned id, size_t *count);
+struct sched_class sjf_sched_class, srtf_sched_class;
+```
+
+两个调度类各自提供 pick_next 和 proc_tick，复用公共链表回调。为 sched_class 追加可选 should_preempt，SRTF 绑定 shorter。用户程序 schedtest 负责创建、回收和失败清理。
+
+[SPECIFICATION]
+
+### 1. 策略选择与抢占
+
+SCHED=sjf 绑定 sjf_sched_class，SCHED=srtf 绑定 srtf_sched_class。两者复用公共链表的前三个回调，分别实现 pick_next 和空操作 proc_tick。按队首到队尾扫描一次，只有比较值严格更小时才更新候选。空队列返回 NULL，平局保留先入队者。
+
+| 条件 | SJF | SRTF |
+| --- | --- | --- |
+| 选择依据 | burst_time | remaining_time |
+| 新任务就绪 | 等待下次正常调度 | 严格更短时请求抢占 |
+| 预计时长缺失 | 按 1 tick 比较 | 按 1 tick 比较 |
+
+为 sched_class 增加可选回调 `bool (*should_preempt)(const struct proc_struct *running, const struct proc_struct *ready)`。SRTF 只在唤醒成功入队后比较，框架负责置 need_resched。回调不能摘链或直接切换进程。
+
+时钟每次先结算当前任务，再唤醒到期任务。remaining_time 每次最多减一，最低为零。已登记任务剩余值为零时仍按零比较，直到进程自行退出。验证当前任务原剩余 6 tick、本次扣减后剩余 5 tick 的情形：新任务预计分别为 4、5、6 tick 时，只有 4 应触发抢占。
+
+### 2. 登记与延迟唤醒
+
+1. 使用系统调用号 254，按 id、count、delay、burst、priority 的顺序传参。work_units 留在用户态。CASE=0 禁用登记。每次仅接受同一父进程的一组任务，满足 1 <= id <= count <= 32，burst 和 priority 为正。拒绝重复编号、重复登记、组内数量不一致及其他父进程的混入。
+2. 关中断后登记任务，写入初始时长和优先级，清除准备期统计，设置可中断睡眠。最后一名登记者也必须阻塞。全员到齐后的下一 tick 记为 t0。
+3. 在 now - t0 达到 delay 时按编号调用 wakeup_proc，同一任务只释放一次。首次就绪才记录 arrival_time。登记成功的子进程从系统调用返回 0 后开始计算，失败返回负值。
+4. 父进程创建失败时终止并回收已创建的子进程。处理重复编号、阻塞期间被 kill、父进程退出和异常取消，清除失效 PCB 引用，唤醒仍在等待的组员。连续启动两组任务，验证登记状态不残留。
+
+### 3. 测量口径
+
+- 每次实际等待从入队算到选中，登记和延迟睡眠不计入等待。首次调入时间只写一次。退出前输出 JOB 记录，包括策略、用例、编号、PID、优先级、预计时长、到达、首次运行、完成、等待、CPU 时间。
+- 仅当 next != current 时输出 SW，记录相对 tick、原 PID、新 PID。从 t0 统计到最后一个任务退出，输出 SUMMARY。分别汇总全部切换和子任务直接切换，不能把父进程回收子任务时发生的切换都算成抢占。
+- 单个任务的周转时间为完成减到达，响应时间为首次运行减到达。对本实验无额外阻塞的计算任务，检查周转是否等于就绪等待加 CPU 时间。若不一致，保留原始记录并排查时钟结算顺序。
+
+### 4. 对照用例与验收
+
+下表每个任务按（到达偏移，预计 CPU 时间，优先级，工作单位）给出。每单位执行 600 万次 volatile 无符号累加。跨策略固定相同工作量，禁止用墙钟截止时间代替计算量。
+
+| 用例 | 任务参数 | 编译策略 | 重点核对 |
+| --- | --- | --- | --- |
+| CASE=3 | A(0,30,1,30)、B(0,5,1,5)、C(0,15,1,15) | fifo、sjf、srtf | 三者到达均为 0。记录完成顺序和平均周转时间 |
+| CASE=4 | A(0,30,1,30)、B(5,4,1,4) | sjf、srtf | B 必须在第 5 tick 就绪。核对首次调入、A 的恢复时刻和实际切换 |
+
+切换配置前执行 make clean。每种组合独立启动 QEMU 五次，核对策略名、任务数、正常退出和内存检查，再汇总逐轮结果。响应为 0 tick 只表示同一节拍内开始执行。恢复默认配置后运行原评分程序，单独报告评分和扩展实验结果。
+`````
+
+## Challenge 1：非抢占式静态优先级调度
+
+**负责人：** 2412604-刘泽民
+
+`````markdown
+[PROMPT]
+**任务**：在 ucore Lab 6 代码库中实现非抢占式静态优先级调度算法，并编写 4 个独立自包含的用户态定量测试程序，文件命名和代码格式与现有 `kern/schedule/` 和 `user/` 保持一致：
+1. 新建 `kern/schedule/default_sched_priority_np.c`，实现非抢占式静态优先级调度类 `priority_np_sched_class`（`.name = "priority_np_scheduler"`）。
+2. 修改 `kern/schedule/default_sched.h`，增加 `extern struct sched_class priority_np_sched_class;`。
+3. 修改 `kern/schedule/sched.c` 的 `sched_init()`，增加 `#if defined(SCHED_PRIO_NP) / #elif defined(SCHED_RR) / #else` 宏切换，默认仍为 `&stride_sched_class`。
+4. 修改 `kern/process/proc.c` 的 `do_fork()`，在 `proc->parent = current;` 后增加 `proc->lab6_priority = current->lab6_priority;`。
+5. 新建 4 个自包含测试程序 `user/sched_prio_order.c`、`user/sched_mixed.c`、`user/sched_preempt_cmp.c`、`user/sched_starve.c`，仅引用原始 `<ulib.h>`/`<stdio.h>`/`<string.h>`/`<stdlib.h>`，不向 `user/libs/` 增加额外文件。
+
+[RELY]
+- `kern/schedule/sched.h`、`kern/schedule/default_sched.h`、`kern/process/proc.h`（`lab6_priority` 数值越大优先级越高）、`libs/list.h`、`kern/debug/assert.h`。
+- `user/libs/ulib.h`（`fork`/`exit`/`waitpid`/`yield`/`getpid`/`gettime_msec`/`lab6_setpriority`），`cprintf` 不支持 `%f`，小数用定点整数 `%u.%02u` 输出。
+
+[GUARANTEE]
+```c
+static void priority_np_init(struct run_queue *rq);
+static void priority_np_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void priority_np_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *priority_np_pick_next(struct run_queue *rq);
+static void priority_np_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+struct sched_class priority_np_sched_class;
+```
+
+[SPECIFICATION]
+- `priority_np_init`：初始化 `rq->run_list`，`rq->lab6_run_pool = NULL`，`rq->proc_num = 0`。
+- `priority_np_enqueue`：按 `lab6_priority` 降序插入 `rq->run_list`（只插在第一个严格更低优先级节点前，保证同优先级 FIFO）；维护 `proc->rq`、`rq->proc_num`、`proc->time_slice`；不设置 `current->need_resched = 1`。
+- `priority_np_dequeue`：断言 `!list_empty(&(proc->run_link)) && proc->rq == rq && rq->proc_num > 0`，摘链并更新计数和 `proc->rq = NULL`。
+- `priority_np_pick_next`：队列为空返回 `NULL`，否则返回队首进程，不执行出队。
+- `priority_np_proc_tick`：非抢占语义，时钟节拍到来时不置 `proc->need_resched = 1`。
+- 4 个测试程序均先标定 10ms 忙等循环数，通过退出码高低 16 位打包回传响应时间与完成时间，父进程统一打印 RT/WT/TT/WTT、ATT/AWT/ART/AWTT、吞吐量与完成顺序。
+`````
+
+## Challenge 1：抢占式静态优先级调度
+
+**负责人：** 2412604-刘泽民
+
+`````markdown
+[PROMPT]
+**任务**：在 ucore Lab 6 代码库中实现抢占式静态优先级调度算法，沿用 `kern/schedule/default_sched_priority_np.c` 的队列结构、函数命名和代码格式：
+1. 新建 `kern/schedule/default_sched_priority_p.c`，实现 `priority_p_sched_class`（`.name = "priority_p_scheduler"`）。
+2. 修改 `kern/schedule/default_sched.h`，增加 `extern struct sched_class priority_p_sched_class;`。
+3. 修改 `kern/schedule/sched.c` 的 `sched_init()`，增加 `#elif defined(SCHED_PRIO_P)` 绑定 `&priority_p_sched_class`，默认仍为 `&stride_sched_class`。
+
+[RELY]
+- `kern/schedule/sched.h`、`kern/schedule/default_sched.h`、`kern/schedule/default_sched_priority_np.c`、`kern/process/proc.h`（`idleproc`/`initproc`/`current`、`lab6_priority`、`need_resched`）、`libs/list.h`、`kern/debug/assert.h`。
+
+[GUARANTEE]
+```c
+static void priority_p_init(struct run_queue *rq);
+static void priority_p_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void priority_p_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *priority_p_pick_next(struct run_queue *rq);
+static void priority_p_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+struct sched_class priority_p_sched_class;
+```
+
+[SPECIFICATION]
+- `priority_p_init` / `priority_p_dequeue` / `priority_p_pick_next`：与 `priority_np_*` 保持一致，队列按 `lab6_priority` 降序维护，同优先级保持 FIFO。
+- `priority_p_enqueue`：按降序插入并维护队列状态后，当 `current != NULL && proc != current && current != idleproc && proc->lab6_priority > current->lab6_priority` 时，立即置 `current->need_resched = 1`。
+- `priority_p_proc_tick`：若 `rq->run_list` 非空且队首进程 `head->lab6_priority > proc->lab6_priority`，置 `proc->need_resched = 1`；若队首优先级不高于当前进程则不触发抢占，同优先级保持 FIFO 连续运行。
+`````

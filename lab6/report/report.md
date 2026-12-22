@@ -15,7 +15,7 @@
 | 成员 | 负责的练习/模块 |
 |------|----------------|
 | 2412591-贺翰林 | 基础模块一：调度框架更新与理解；Challenge 1：FIFO、HRRN |
-| 2414034-丁欣怡 | 基础模块二：RR 时间片轮转；Challenge 1：SJF、SRTF |
+| 2414034-丁欣怡 | 基础模块二：RR 时间片轮转；Challenge 1：SJF、SRTF、任务登记与唤醒、T3/T4 实验；评分与提示词汇总 |
 | 2412604-刘泽民 | 基础模块三：Stride 步进调度；Challenge 1：非抢占式优先级调度、抢占式优先级调度 |
 
 实验报告如何分工？
@@ -42,7 +42,7 @@
 | 成员 | AI 编程工具 | 底层模型 | 备注 |
 |------|------------|---------|------|
 | 2412591-贺翰林 | DeepSeek Harness | DeepSeek-V4.1-Flash | |
-| 2414034-丁欣怡 | Codex | GPT-6.2 Sol | |
+| 2414034-丁欣怡 | Codex | GPT-6.3 Astra | |
 | 2412604-刘泽民 | Claude Code（VS Code插件） | DeepSeek-V4.1-Flash | |
 
 **说明：**
@@ -761,6 +761,166 @@ kern/schedule/sched.c:55: undefined reference to `default_sched_class'
 ### 功能模块二：Round Robin 调度算法
 
 **负责人：** 2414034-丁欣怡
+
+#### 模块功能描述
+
+**需要实现的函数和调度类**
+
+```c
+static void RR_init(struct run_queue *rq);
+static void RR_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void RR_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *RR_pick_next(struct run_queue *rq);
+static void RR_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+struct sched_class default_sched_class;
+```
+
+**功能说明**
+
+RR 为就绪进程提供等长的 CPU 时间片。假设 A、B、C 依次就绪，A 用完时间片后回到队尾，B 成为新的队首。若 A 提前阻塞，则等待唤醒后携带剩余时间片重新入队。只有一个进程可运行时，框架可能再次选中当前进程，此时无需切换上下文。
+
+| 操作 | 关键步骤 | 需要保持的条件 |
+| --- | --- | --- |
+| 初始化 | 用 list_init 建立循环链表哨兵 | 队列为空，计数为 0，时间片上限为正 |
+| 入队 | list_add_before 在哨兵前插入 | 节点只能挂入一个队列，idle 不参与轮转 |
+| 出队 | list_del_init 摘链并恢复自环 | 清空所属队列，计数减一，保留时间片 |
+| 选择 | list_next 取队首，le2proc 还原 PCB | 空队列返回 NULL，重复查看不改变队列 |
+| 时钟处理 | 递减正时间片，耗尽时置 need_resched | 不能减成负数，由框架在安全点调度 |
+
+#### 最终提示词
+
+`````markdown
+[PROMPT]
+
+**任务**：在 ucore Lab 6 中实现单核时间片轮转调度器。就绪进程按入队顺序获得 CPU。进程用完时间片后，若仍可运行，由调度框架将它放回队尾。
+
+**操作要求**：先核对 sched_class 的回调签名、schedule 的调用顺序和评分程序的初始化方式。仅在 default_sched.c 的 lab6 function2 标记处补全实现，将 YOUR CODE 替换为 2414034。保留头文件、通用调度流程、默认策略选择和评分程序。五个回调均为 static，使用指定成员初始化唯一的全局调度类。
+
+**输出要求**：直接修改源文件，说明每个回调改变了哪些字段。分别报告编译、RR 单项、QEMU 轮转和完整评分结果。若某项依赖尚未合入，记录阻塞位置和已完成的测试范围。
+
+[RELY]
+
+```c
+#define MAX_TIME_SLICE 5
+extern struct proc_struct *idleproc;
+extern struct sched_class default_sched_class;
+```
+
+- run_queue 的 run_list 是双向循环链表哨兵，proc_num 只统计已入队进程，max_time_slice 为本队列的时间片上限。
+- 进程使用 run_link 加入就绪队列。list_link 属于全局进程表，不能用于 RR 入队。未入队进程满足 rq == NULL 且 run_link 自环。
+- 可使用 list_init、list_empty、list_next、list_add_before、list_del_init、le2proc 和 assert。调用者负责临界区保护、判断进程状态及实际上下文切换。
+- schedule 依次执行当前进程回队、pick_next、dequeue。时钟中断通过 proc_tick 通知策略，返回用户态前由框架检查 need_resched。
+
+[GUARANTEE]
+
+```c
+static void RR_init(struct run_queue *rq);
+static void RR_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void RR_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *RR_pick_next(struct run_queue *rq);
+static void RR_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+struct sched_class default_sched_class;
+```
+
+[SPECIFICATION]
+
+### 1. 初始化与队列不变量
+
+RR_init 建立空哨兵并清零 proc_num。保留调用者给出的正上限，若上限非正则使用 MAX_TIME_SLICE。评分器传入全零队列时也必须得到有效上限。
+
+每次入队或出队完成后，proc_num 等于从哨兵可达的进程节点数。已入队进程的 rq 指向该队列，出队进程的 rq 为空且节点自环。所有队列操作均为 O(1)，不遍历全局进程表。
+
+### 2. 五个回调的行为
+
+- RR_enqueue 遇到 idleproc 直接返回。先断言所属队列为空且节点未挂链，再用 list_add_before 将节点插到哨兵之前，设置 rq 并将计数加一。只有 time_slice <= 0 或 time_slice > max_time_slice 才补满时间片。
+- RR_pick_next 遇到空队列返回 NULL。否则取哨兵的后继，用 le2proc 和 run_link 得到 PCB。连续调用两次应返回同一候选，队列和时间片保持不变。
+- RR_dequeue 在修改链表前检查所属队列、节点状态和非零计数。用 list_del_init 摘链，清空 rq，计数减一，保留时间片余量。
+- RR_proc_tick 对正余量减一，耗尽时置 need_resched。余量为零时不得继续递减，余量仍为正时不得清除已有调度请求。回调内不得入队或直接调用 schedule。
+- 将 RR_init 和以上四个回调绑定到 default_sched_class，名称严格为 "RR_scheduler"。
+
+### 3. 验收用例
+
+| 初始条件与操作 | 可观察结果 |
+| --- | --- |
+| 初始化全零队列，再调用 pick_next | 上限为 5，计数为 0，返回 NULL |
+| 按 A、B、C 入队，连续查看两次，再摘出 A | 两次均选 A，摘出后队首为 B，计数为 2 |
+| A 剩余 2 tick 时阻塞，唤醒后重新入队 | 顺序为 B、C、A，A 仍剩 2 tick |
+| A 余量为 1，连续调用两次 proc_tick | 两次结束时余量均为 0，need_resched 已置位 |
+| 重复入队同一节点 | 在修改链表之前触发断言，单独验证此负例 |
+
+在独立测试配置下分别使用 1、5、10 tick，固定三个同优先级进程的工作量。记录前六次调入的时刻、PID 和子任务之间的直接切换次数。恢复默认配置后复跑 make grade。
+`````
+
+#### 提示词设计说明与实现分析
+
+规格将队列状态分为节点、归属和计数三个部分。仅检查进程状态无法发现重复挂链，因此入队前同时检查 rq 和 run_link。评分程序会将运行队列整体清零后调用初始化函数，规格要求此时恢复默认上限 5，又允许框架预设其他正值，以便比较不同时间片。选择和摘链分开，避免框架再次摘除同一节点。
+
+#### 实现迭代过程
+
+##### 第一次迭代：检查首次入队与独立测试
+
+**遇到的问题**
+
+内核可以编译，但首次入队触发 `proc->rq == NULL && list_empty(&proc->run_link)` 断言。此时模块一尚未完成，分配 PCB 时只清零了内存。空链表的两个指针应指向节点自身，清零不能建立自环。同期评分程序还引用了尚未定义的 stride_sched_class，链接失败。
+
+**问题解决策略**
+
+保留断言，在隔离副本中补齐节点初始化、调度类调用和时钟回调，先运行官方 RR 单项测试，再验证空队列、连续查看、出队复用、余量保留和时间片越界。官方单项和边界测试均通过。
+
+##### 第二次迭代：集成调度框架与评分程序
+
+**遇到的问题**
+
+模块一、三合入后，评分程序提示 `no $qemu_out`。单独连接 GDB 时出现 `Truncated register 37 in remote 'g' packet`，调试器未正确识别 RISC-V 寄存器布局。
+
+**问题解决策略与最终结果**
+
+让 gdb-multiarch 加载内核 ELF 再连接 QEMU。原评分脚本中的 RR、Stride、用户程序和内核输出检查全部通过，得分 60/60。
+
+#### QEMU 轮转测试记录
+
+早期隔离测试中，三个同优先级子进程分别完成 1.5 亿次无符号累加。每种配置运行一次，前六次调入顺序均为 3 → 4 → 5 → 3 → 4 → 5。
+
+| 时间片（tick） | 前六次调入时刻（tick） | 首轮 PID 3 到 PID 5 的间隔 | 子任务间直接切换次数 |
+| ---: | --- | ---: | ---: |
+| 1 | 3、4、5、6、7、8 | 2 | 119 |
+| 5 | 1、6、11、16、21、26 | 10 | 14 |
+| 10 | 2、12、22、32、42、52 | 20 | 8 |
+
+直接切换次数只统计前后 PID 均为 3、4、5 中不同进程的记录，包含任务退出后的交接。首轮间隔从 PID 3 首次调入算起。
+
+#### 思考题：Lab 6 为什么要修改 Lab 5 的 schedule()？
+
+Lab 5 从当前进程在 `proc_list` 中的位置向后查找，跳过不可运行的进程。这个顺序取决于进程在全局链表中的位置。Lab 6 的 RR 要求按进入就绪队列的先后顺序调度，两种顺序可能不同。
+
+例如，全局链表依次为 A、B、C。A 正在运行，C 已经就绪，B 刚从阻塞中唤醒。此时 RR 就绪队列为 C、B。A 用完时间片后回到队尾，队列变成 C、B、A，所以应当选中 C。若仍从全局链表中的 A 向后扫描，就会选中 B，让刚唤醒的进程越过已经等待的 C。
+
+因此，Lab 6 的 `schedule()` 先将仍可运行的非空闲进程交给调度类入队，再调用 `pick_next` 选择候选，由 `dequeue` 将其摘出。没有候选时才运行空闲进程。这样，RR 可以在常数时间内选出队首，切换到 Stride 时也能沿用同一套调度流程。
+
+#### 思考题：RR 有哪些优缺点？时间片大小如何影响系统性能？
+
+RR 无需预知任务的运行时间。只要进程持续就绪，且新任务从队尾进入，它就能依次获得 CPU。代价是所有进程都按相同的时间片上限轮转，紧急任务也要等待排在前面的任务。
+
+设有 $n$ 个持续就绪的进程，每个进程都用满长度为 $q$ 的时间片。忽略切换开销，一个进程用完时间片后，要等其余 $n-1$ 个进程各运行一次才能再次获得 CPU，等待时间约为 $(n-1)q$。本次实验中三个进程持续竞争 CPU 时，首轮从 PID 3 调入到 PID 5 调入需经过两个时间片。取 $q$ 分别为 1、5、10 tick 时，实测间隔分别为 2、10、20 tick，与推算一致。
+
+时间片越短，后排进程越快得到响应，但切换更频繁。本次三组实验中，子任务之间的直接切换次数分别为 119、14、8。时间片过长时，许多任务能在第一个时间片内完成，RR 的表现趋近先来先服务。选择时间片需要同时考虑响应要求和切换成本，仅凭切换次数还不能确定哪个配置的吞吐量最高。
+
+#### 思考题：如何修改提示词，使 RR 支持优先级？
+
+如果目标是让高优先级进程获得更多 CPU 时间，同时保证低优先级进程也能轮到，可以在原提示词中增加以下约束。
+
+- **[RELY]** 复用 `lab6_priority` 作为权重，数值越大，分配的时间片越长。将队列的 `max_time_slice` 作为基础时间片，明确单次运行的安全上限。
+- **[GUARANTEE]** 保留五个 RR 回调和队尾轮转顺序，新增计算进程时间片上限的辅助函数，统一供入队和优先级调整时使用。
+- **[SPECIFICATION]** 权重为零时按 1 处理。按基础时间片乘以权重计算个人上限，乘法前检查溢出并限制最大值。新任务或时间片耗尽的任务获得完整个人时间片。提前阻塞的任务保留余量，若优先级降低，则将余量截断到新上限。入队时应按个人上限判断余量是否合法，否则高权重进程的合法余量可能被误判为越界。
+- **验收要求** 设置三个持续就绪的计算任务。等权时检查原有轮转顺序。权重为 1、2、3 且未触发上限时，观察多个完整轮次，检查累计 CPU 时间是否接近 1∶2∶3，并确认最低权重任务每轮都能运行。这里应统计运行时间，因为三者每轮被选中的次数仍然相同。
+
+#### 思考题：当前 RR 是否支持多核调度？提示词还需增加哪些要求？
+
+当前实现只适用于单核。调度框架使用全局 `current` 和单个运行队列，关中断只能阻止本核被中断。若两核同时查看队首，可能在任一核摘链之前就选中同一进程，导致重复出队，甚至让同一进程在两核同时运行。
+
+在提示词中应明确每个 CPU 独立维护当前进程和运行队列，用自旋锁保护入队、选取和摘链，将选取与摘链放在同一临界区中。跨核迁移时按固定的 CPU 编号顺序获取两把队列锁，避免相互等待。还要规定唤醒任务时如何选择目标核、何时向远端核发送重调度通知，以及怎样结合 CPU 亲和性进行负载均衡。
+
+验收时至少使用两个核，并发执行唤醒、调度和迁移。检查同一进程不会同时在两核运行、同一节点不会挂入两个队列、迁移前后任务总数守恒，并验证空闲核能够接收可迁移任务。
 
 ---
 
@@ -1506,7 +1666,7 @@ T2 说明：
 - 与 FIFO 相比，HRRN 在本例中把平均等待从 447.5 ms 降到 225.0 ms，把平均周转从 570.0 ms 降到 360.0 ms，代价是长作业 J0 的等待从 300 ms 增加到 450 ms。这正是 HRRN “照顾短作业但通过等待老化避免饥饿”的折中。
 - T2 的到达控制依赖控制进程忙等待，RR 下控制进程本身会被时间片抢占，因此 T2 的正式对比只使用非抢占的 FIFO/HRRN；T1 则可同时比较 FIFO、RR、HRRN。
 
-当前分支的成员二 SJF/SRTF 尚未合入，因此这里的 T1/T2 定量对比使用了已实现的 FIFO、RR、HRRN；本组分工中的 T1（FIFO/RR/SJF）和 T2（FIFO/SJF/HRRN）在合并 SJF/SRTF 后，可复用同一个测试程序补充对比。测试结果会随 QEMU 运行环境、校准结果和输出开销有小幅波动，但 FIFO 的顺序性和 HRRN 的响应比选择顺序稳定。
+开展 T1/T2 测试时，SJF/SRTF 尚未合入，因此这里的 T1/T2 定量对比使用了已实现的 FIFO、RR、HRRN；本组分工中的 T1（FIFO/RR/SJF）和 T2（FIFO/SJF/HRRN）在合并 SJF/SRTF 后，可复用同一个测试程序补充对比。测试结果会随 QEMU 运行环境、校准结果和输出开销有小幅波动，但 FIFO 的顺序性和 HRRN 的响应比选择顺序稳定。
 
 修改完成后，在默认 `stride` 下重新执行 `make clean`、`make -j4` 和 `make grade`，结果为 `[Test RR Scheduler] PASS`、`[Test Stride Scheduler] PASS`、`check output: OK`、`Total Score: 60/60`；新增的 FIFO/HRRN 程序没有破坏原有 lab6 回归测试。
 
@@ -1781,6 +1941,200 @@ struct sched_class priority_p_sched_class;
 
 ---
 
+
+#### 5. SJF、SRTF 与任务同步实验
+
+**负责人：** 2414034-丁欣怡
+
+##### 模块功能描述
+
+**需要实现或修改的函数和调度类**
+
+```c
+int lab6_job_ready(uint32_t id, uint32_t count, uint32_t delay,
+                   uint32_t burst, uint32_t priority);
+int sys_lab6_job_ready(uint32_t id, uint32_t count, uint32_t delay,
+                       uint32_t burst, uint32_t priority);
+int sched_job_ready(uint32_t id, uint32_t count, uint32_t delay,
+                    uint32_t burst, uint32_t priority);
+void sched_jobs_tick(size_t now);
+void sched_job_switch(struct proc_struct *prev, struct proc_struct *next);
+void sched_job_exit(struct proc_struct *p, int status);
+const struct sched_job *sched_case_34(unsigned id, size_t *count);
+struct sched_class sjf_sched_class, srtf_sched_class;
+```
+
+**功能说明**
+
+SJF 和 SRTF 共用一条就绪队列。T3 观察同时到达时选择顺序对周转的影响，T4 观察短任务中途到达时能否抢占。为排除 fork 和登记耗时，所有子进程先等待同一启动时刻，随后由时钟按到达偏移唤醒。
+
+##### 最终提示词
+
+`````markdown
+[PROMPT]
+
+**任务**：实现非抢占式短作业优先 SJF 和抢占式最短剩余时间优先 SRTF。设计可重复的 T3、T4 实验，分别检验同时到达时的选择顺序，以及短作业错峰到达时的抢占行为。
+
+**操作要求**：在 sched_sjf.c 和 sched_srtf.c 中分别定义调度类。复用现有 SCHED 选择机制、公共链表和 burst_time 字段。将登记、唤醒与统计集中在 sched_jobs.c，用户程序 schedtest 读取 sched_case_34 提供的只读任务数组。保留默认 Stride、原有策略、253 号 set_burst、255 号 set_priority 和全部评分程序。
+
+**输出要求**：直接完成可编译的内核与用户态代码。说明登记、就绪、首次运行、抢占和退出各阶段的状态变化。给出每种组合的实测数据、计算方法及异常测试结果，明确区分预测值与实际 CPU 时间。
+
+[RELY]
+
+```c
+void sched_list_init(struct run_queue *rq);
+void sched_list_enqueue(struct run_queue *rq, struct proc_struct *proc);
+void sched_list_dequeue(struct run_queue *rq, struct proc_struct *proc);
+void wakeup_proc(struct proc_struct *proc);
+void schedule(void);
+extern volatile size_t ticks;
+```
+
+- 公共链表负责队尾插入、摘链、rq 归属及 proc_num 计数。框架选中候选后统一摘链。
+- PCB 已有 burst_time、enqueue_time、lab6_priority 和 need_resched。新增 job_id、remaining_time、arrival_time、first_run_time、waiting_time 与 cpu_ticks，时间戳使用 size_t。第 0 tick 有效，未设置时间戳使用 (size_t)-1。
+- 系统调用从 a1 至 a5 传递五个标量。单核临界区使用 local_intr_save 和 local_intr_restore，等待状态包含 WT_INTERRUPTED。用户程序可调用 fork、waitpid、kill 和 exit。
+
+[GUARANTEE]
+
+```c
+int lab6_job_ready(uint32_t id, uint32_t count, uint32_t delay,
+                   uint32_t burst, uint32_t priority);
+int sys_lab6_job_ready(uint32_t id, uint32_t count, uint32_t delay,
+                       uint32_t burst, uint32_t priority);
+int sched_job_ready(uint32_t id, uint32_t count, uint32_t delay,
+                    uint32_t burst, uint32_t priority);
+void sched_jobs_tick(size_t now);
+void sched_job_switch(struct proc_struct *prev, struct proc_struct *next);
+void sched_job_exit(struct proc_struct *p, int status);
+const struct sched_job *sched_case_34(unsigned id, size_t *count);
+struct sched_class sjf_sched_class, srtf_sched_class;
+```
+
+两个调度类各自提供 pick_next 和 proc_tick，复用公共链表回调。为 sched_class 追加可选 should_preempt，SRTF 绑定 shorter。用户程序 schedtest 负责创建、回收和失败清理。
+
+[SPECIFICATION]
+
+### 1. 策略选择与抢占
+
+SCHED=sjf 绑定 sjf_sched_class，SCHED=srtf 绑定 srtf_sched_class。两者复用公共链表的前三个回调，分别实现 pick_next 和空操作 proc_tick。按队首到队尾扫描一次，只有比较值严格更小时才更新候选。空队列返回 NULL，平局保留先入队者。
+
+| 条件 | SJF | SRTF |
+| --- | --- | --- |
+| 选择依据 | burst_time | remaining_time |
+| 新任务就绪 | 等待下次正常调度 | 严格更短时请求抢占 |
+| 预计时长缺失 | 按 1 tick 比较 | 按 1 tick 比较 |
+
+为 sched_class 增加可选回调 `bool (*should_preempt)(const struct proc_struct *running, const struct proc_struct *ready)`。SRTF 只在唤醒成功入队后比较，框架负责置 need_resched。回调不能摘链或直接切换进程。
+
+时钟每次先结算当前任务，再唤醒到期任务。remaining_time 每次最多减一，最低为零。已登记任务剩余值为零时仍按零比较，直到进程自行退出。验证当前任务原剩余 6 tick、本次扣减后剩余 5 tick 的情形：新任务预计分别为 4、5、6 tick 时，只有 4 应触发抢占。
+
+### 2. 登记与延迟唤醒
+
+1. 使用系统调用号 254，按 id、count、delay、burst、priority 的顺序传参。work_units 留在用户态。CASE=0 禁用登记。每次仅接受同一父进程的一组任务，满足 1 <= id <= count <= 32，burst 和 priority 为正。拒绝重复编号、重复登记、组内数量不一致及其他父进程的混入。
+2. 关中断后登记任务，写入初始时长和优先级，清除准备期统计，设置可中断睡眠。最后一名登记者也必须阻塞。全员到齐后的下一 tick 记为 t0。
+3. 在 now - t0 达到 delay 时按编号调用 wakeup_proc，同一任务只释放一次。首次就绪才记录 arrival_time。登记成功的子进程从系统调用返回 0 后开始计算，失败返回负值。
+4. 父进程创建失败时终止并回收已创建的子进程。处理重复编号、阻塞期间被 kill、父进程退出和异常取消，清除失效 PCB 引用，唤醒仍在等待的组员。连续启动两组任务，验证登记状态不残留。
+
+### 3. 测量口径
+
+- 每次实际等待从入队算到选中，登记和延迟睡眠不计入等待。首次调入时间只写一次。退出前输出 JOB 记录，包括策略、用例、编号、PID、优先级、预计时长、到达、首次运行、完成、等待、CPU 时间。
+- 仅当 next != current 时输出 SW，记录相对 tick、原 PID、新 PID。从 t0 统计到最后一个任务退出，输出 SUMMARY。分别汇总全部切换和子任务直接切换，不能把父进程回收子任务时发生的切换都算成抢占。
+- 单个任务的周转时间为完成减到达，响应时间为首次运行减到达。对本实验无额外阻塞的计算任务，检查周转是否等于就绪等待加 CPU 时间。若不一致，保留原始记录并排查时钟结算顺序。
+
+### 4. 对照用例与验收
+
+下表每个任务按（到达偏移，预计 CPU 时间，优先级，工作单位）给出。每单位执行 600 万次 volatile 无符号累加。跨策略固定相同工作量，禁止用墙钟截止时间代替计算量。
+
+| 用例 | 任务参数 | 编译策略 | 重点核对 |
+| --- | --- | --- | --- |
+| CASE=3 | A(0,30,1,30)、B(0,5,1,5)、C(0,15,1,15) | fifo、sjf、srtf | 三者到达均为 0。记录完成顺序和平均周转时间 |
+| CASE=4 | A(0,30,1,30)、B(5,4,1,4) | sjf、srtf | B 必须在第 5 tick 就绪。核对首次调入、A 的恢复时刻和实际切换 |
+
+切换配置前执行 make clean。每种组合独立启动 QEMU 五次，核对策略名、任务数、正常退出和内存检查，再汇总逐轮结果。响应为 0 tick 只表示同一节拍内开始执行。恢复默认配置后运行原评分程序，单独报告评分和扩展实验结果。
+`````
+
+##### 实现迭代过程
+
+**第一轮：对齐现有接口。** 组内已有 SCHED 切换、公共链表和设置预计时长的系统调用。复用这些机制，保留默认 Stride，新增 254 号登记调用。将登记和阻塞放入同一临界区，避免最后一个子进程在其他任务启动前抢先计算。
+
+**第二轮：核对抢占与计时。** 首轮 T4 的轨迹中，子任务退出还会唤醒父进程。若直接把所有切换计为抢占，会把正常回收过程也算进去。逐条核对前后 PID，分别统计全部实际切换和子任务间直接切换，再用周转时间等于等待时间加 CPU 时间校验计算型任务的记录。
+
+**最终结果。** 五种用例与策略组合各运行五轮，共得到 65 条任务记录。所有轮次均通过进程退出和内存检查。
+
+##### 调度规则与登记时序
+
+SJF 每次选择 burst_time 最小的就绪进程。SRTF 使用 remaining_time，在 wakeup_proc 把任务加入队列后检查 should_preempt，只有新任务严格更短才请求抢占。两者均复用公共链表，扫描时遇到相同值保留先入队者，空队列返回 NULL。选择成本 O(n)，摘链和队尾插入 O(1)。未设置预计时长的普通任务按 1 tick 处理。已有 setburst 同时初始化剩余时间。每次时钟只扣减当前任务一次，预计时间减到零也必须等程序自行退出。
+
+用户程序通过 254 号系统调用传递编号、总数、到达偏移、预计时长和优先级。单核关中断保护登记和可中断睡眠，最后一个子进程也阻塞。在全员登记后的下一 tick 建立统一零点。时钟先结算当前任务，再按编号唤醒到期进程，因此长任务无需主动让出 CPU。首次就绪前的等待不进入统计。父进程退出、子进程异常退出或登记冲突时清理登记并唤醒等待者。当前只支持一组、最多 32 个任务，CASE=0 禁用登记。
+
+原分工设想的通用测试和输出接口在基线尚未提供。为兼容现有独立用户程序，本次新增 schedtest 作为 T3/T4 入口，在 sched_jobs.c 输出 JOB、SW 和 SUMMARY 记录。CASE=3 和 4 均测至任务全部完成。
+
+##### 测试用例与测量方法
+
+三个任务按编号记作 A、B、C，优先级统一为 1。每个工作单位执行 600 万次 volatile 无符号累加，工作单位数等于预计 tick 数。切换策略时保持工作量不变。预跑 T4 的 A 实测 29 tick，B 实测 3 tick。每种组合独立启动 QEMU 五次。周转为完成减到达，响应为首次调入减到达。所有 65 条任务记录都满足周转等于等待加 CPU 时间。每次真实切换记录前后 PID，从统一起点统计至最后一个子任务退出，包含 idle 首次调入和父进程唤醒。
+
+##### T3 同时到达
+
+A、B、C 预计分别需要 30、5、15 tick，全部在第 0 tick 就绪。每次对三个周转时间取均值，再对五轮等权平均。
+
+| 策略 | 五轮完成顺序 | 平均周转（tick） | 各轮均值范围 |
+| --- | --- | ---: | ---: |
+| FIFO | A → B → C | 35.53 | 35.00～36.33 |
+| SJF | B → C → A | 22.87 | 22.67～23.33 |
+| SRTF | B → C → A | 22.87 | 22.67～23.33 |
+
+五轮平均周转时间明细（tick）
+
+| 策略 | 第一轮 | 第二轮 | 第三轮 | 第四轮 | 第五轮 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FIFO | 36.33 | 35.67 | 35.00 | 35.33 | 35.33 |
+| SJF | 22.67 | 22.67 | 23.33 | 23.00 | 22.67 |
+| SRTF | 23.00 | 22.67 | 22.67 | 23.33 | 22.67 |
+
+短任务先执行后，平均周转较 FIFO 减少约 35.6%。同时到达且没有后续短任务插入，SRTF 没有额外的抢占机会。第一轮 FIFO 实测完成时刻为 28、33、48，说明实际计算量与预估时长存在误差。
+
+##### T4 延迟到达
+
+A 在第 0 tick 到达，估计 30 tick。B 在第 5 tick 到达，估计 4 tick。五轮中两种策略的响应和切换次数各自稳定。
+
+| 策略 | B 响应（tick） | 实际切换 | 子任务直接切换 | 平均总历时（tick） |
+| --- | ---: | ---: | ---: | ---: |
+| SJF | 23 | 3 | 0 | 31.6 |
+| SRTF | 0 | 4 | 1 | 31.8 |
+
+第一轮的调度时间线（单位为 tick，同一时刻的父进程切换在下文说明）
+
+```text
+SJF    0 ────────── A ────────── 28 ─ B ─ 32
+SRTF   0 ─ A ─ 5 ─ B ─ 8 ─────── A ────── 32
+```
+
+首轮 SJF 中 A 在第 28 tick 结束，先唤醒父进程，父进程再次阻塞后 B 才运行。SRTF 在第 5 tick 从 A 直接切到 B，第 8 tick B 退出，经父进程返回 A，第 32 tick A 结束。响应 0 表示同一 tick 内开始执行。增加的一次切换可由轨迹直接验证，0.2 tick 的历时差受时钟粒度、模拟器负载及串口输出影响，无法单独量化一次抢占耗时。
+
+SJF 适合可预估的批处理任务，SRTF 适合短任务错峰到达且要求快速响应的场景。长任务可能因短任务持续进入而饥饿。低估服务时间会让剩余值提前归零，后来的任务可能无法抢占。工程上可考虑动态更新估计和等待老化。
+
+##### 回归与交叉复核
+
+默认 Stride 下原评分脚本得到 60/60。首次评分提示无 QEMU 输出，单独运行 GDB 发现远端寄存器包解析失败。指定 gdb-multiarch 加载 bin/kernel 后恢复。未修改评分文件。额外测试覆盖非法编号、超容量、零时长与优先级、重复编号、kill 阻塞进程以及连续登记两组，均通过并完成内存检查。
+
+复跑成员三的 sched_preempt_cmp，低优先级进程先执行并创建高优先级任务。高优任务的首次响应在非抢占式下为 420 ms，在抢占式下为 20 ms，支持抢占有利于高优任务响应的结论。两种策略各复跑一次，数值与组员历史记录存在波动。该程序使用毫秒，不能与 T4 的 tick 直接相比。
+
+##### 复现方法
+
+在 Lab 6 的代码目录执行下列命令。每次切换编译配置前清理旧目标。每条命令对应一个组合，启动后运行至内存检查通过，用 Ctrl+A 再按 X 退出 QEMU。每种组合重复五次。
+
+```bash
+make clean && make SCHED=fifo CASE=3 build-schedtest && make qemu
+make clean && make SCHED=sjf CASE=3 build-schedtest && make qemu
+make clean && make SCHED=srtf CASE=3 build-schedtest && make qemu
+make clean && make SCHED=sjf CASE=4 build-schedtest && make qemu
+make clean && make SCHED=srtf CASE=4 build-schedtest && make qemu
+```
+
+JOB 依次记录策略、用例、任务编号、PID、优先级、预计时长、到达、首次调入、完成、等待及 CPU 时间。SW 的三列为相对时刻、原 PID 和新 PID。SUMMARY 记录总历时与实际切换次数。
+
+---
+
 ## 五、测试与验证
 
 ### 编译与运行方式
@@ -1813,8 +2167,6 @@ make clean && make SCHED=priority_preempt build-sched_starve && make qemu
 
 运行 `make clean && make build-priority && make qemu`：
 
-![Stride 调度器运行 priority 结果](./images/stride.png)
-
 可以看到输出了：
 ```text
 sched class: stride_scheduler
@@ -1833,17 +2185,25 @@ init check memory pass.
 
 #### 2. `make grade` 评分测试
 
-运行 `make grade`：
+在 WSL 中执行以下命令，使用默认 Stride 配置和原评分脚本。
 
-![make grade 测试通过结果](./images/make_grade.png)
+```bash
+make grade GDB="gdb-multiarch bin/kernel"
+```
 
-可以看到输出了 `RR Scheduler: OK`、`Stride Scheduler: OK`、`check result: OK`、`check output: OK`，总分 `Total Score: 60/60`。
+```text
+lab6 injection complete
+priority:                (3.2s)
+  -check result:                               -RR Scheduler:                             OK
+  -Stride Scheduler:                         OK
+OK
+  -check output:                             OK
+Total Score: 60/60
+```
 
 #### 3. Challenge 1 非抢占式优先级排序与同优 FIFO 验证
 
 运行 `make clean && make SCHED=priority build-sched_prio_order && make qemu`：
-
-![PRIO_NP 多优先级排序与同优 FIFO 结果](./images/prio_np_order.png)
 
 可以看到 `sched class: priority_np_scheduler`，6 个 200ms 任务按 `Task1(prio=5,190ms) -> Task3(prio=5,380ms) -> Task4(prio=3,580ms) -> Task0(prio=2,770ms) -> Task5(prio=2,960ms) -> Task2(prio=1,1160ms)` 依次完成，`ATT=673.33 ms`、`AWT=475.00 ms`、`ART=480.00 ms`、`AWTT=3.36`。优先级 5 的 `Task1` 先于 `Task3`，优先级 2 的 `Task0` 先于 `Task5`，且每个任务从 `FirstRun` 到 `Finish` 连续执行约 190~200ms 没有被打断，验证了高优先级优先、同优先级 FIFO 和非抢占连续运行三个特性。
 
@@ -1853,15 +2213,32 @@ init check memory pass.
 
 **非抢占式静态优先级（`PRIO_NP`）：**
 
-![PRIO_NP 错峰到达测试结果](./images/prio_np_preempt_cmp.png)
-
 可以看到 `L(prio=1)` 在 `t=140ms` 处创建高优先级任务 `H(prio=10)` 后并没有被抢占，一直运行到 `570ms` 结束，`H` 才在 `570ms` 开始运行，因此 `H` 的 `RT=430ms`、`WT=430ms`、`TT=530ms`、`WTT=5.30`，综合 `ATT=550.00 ms`、`AWTT=3.12`。
 
 **抢占式静态优先级（`PRIO_P`）：**
 
-![PRIO_P 错峰到达测试结果](./images/prio_p_preempt_cmp.png)
-
 可以看到同样在 `t=140ms` 处创建 `H(prio=10)` 后，`L` 降回优先级 1，下一个时钟节拍（`t=150ms`）`H` 立刻抢占 `L` 并连续运行到 `240ms` 结束，之后才恢复 `L` 执行到 `680ms`。`H` 的响应时间从 `430ms` 降到了 `10ms`，`WT=0ms`、`TT=100ms`、`WTT=1.00`，综合 `ATT` 从 `550.00ms` 降到 `390.00ms`，`AWTT` 从 `3.12` 降到 `1.06`，直接验证了抢占式与非抢占式优先级调度的核心差异。
+
+---
+
+#### 5. Challenge 1 短任务到达时的抢占验证
+
+T4 第一轮的 SRTF 串口输出节选如下。
+
+```text
+sched class: SRTF_scheduler
+SW,0,0,3
+SW,5,3,4
+JOB,srtf,4,2,4,1,4,5,5,8,0,3
+SW,8,4,2
+SW,8,2,3
+JOB,srtf,4,1,3,1,30,0,0,32,3,29
+SUMMARY,32,4
+all user-mode processes have quit.
+init check memory pass.
+```
+
+第 5 tick 的 SW 记录表明 PID 3 将 CPU 交给 PID 4。对应的 JOB 记录中，任务 2 的到达和首次调入均为 5，验证其首次响应为 0 tick。
 
 ---
 
