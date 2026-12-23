@@ -133,9 +133,10 @@ init_main(void *arg)
     cprintf("init check memory pass.\n");
 
     // Keep init alive and enter the existing monitor (the grader stops at readline).
-    for (;;) {
-        kmonitor(NULL);
-    }
+    // for (;;) {
+    //     kmonitor(NULL);
+    // }
+    return 0;
 }
 
 void
@@ -671,8 +672,11 @@ int
 do_exit(int error_code)
 {
     assert(current != NULL);
-    if (current == idleproc || current == initproc) {
-        panic("idle/init process cannot exit.\n");
+    if (current == idleproc) {
+        panic("idleproc exit.\n");
+    }
+    if (current == initproc) {
+        panic("initproc exit.\n");
     }
 
     detach_current_mm();

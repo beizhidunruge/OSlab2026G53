@@ -1895,6 +1895,10 @@ struct sched_class priority_p_sched_class;
 | **Stride** | 923.33 | 723.33 | 125.00 | 4.61 | 5.21 | 响应更快（ART 125ms），仍按高到低优先级顺序 `T1→T3→T4→T5→T0→T2` 完成，但因并发轮转 ATT 升高 |
 | **RR** | 1090.00 | 890.00 | 125.00 | 5.45 | 5.12 | `T0→T2→T3→T5→T1→T4`，不区分优先级，ART 低但 ATT 与 AWTT 最高 |
 
+`SCHED=priority` 下实测截图如下，优先级 5 的 `Task1` 先于 `Task3`、优先级 2 的 `Task0` 先于 `Task5`，且每个任务从 `FirstRun` 到 `Finish` 连续运行约 190~200ms 未被打断：
+
+![PRIO_NP 多优先级排序与同优 FIFO 结果](./images/prio_np_order.png)
+
 ###### 测试 2：`user/sched_mixed.c`（长短混合负载与护航效应）
 
 - **场景设计**：5 个任务同时到达，配置为 `T0(prio=1, 800ms)`、`T1(prio=5, 100ms)`、`T2(prio=3, 300ms)`、`T3(prio=4, 100ms)`、`T4(prio=2, 500ms)`，故意将低优先级长作业排在到达顺序最前面，用来对比不同算法在长短作业混合场景下的平均周转、等待与响应时间。
@@ -1916,6 +1920,12 @@ struct sched_class priority_p_sched_class;
 | **PRIO_P** | **10** | **0** | **100** | **1.00** | 680 | 抢占：`L` 降回低优先级后在下一个时钟节拍（10ms 内）即被 `H` 抢占，`H` 连续跑完后才恢复 `L`，综合 `ATT=390.00ms / ART=5.00ms / AWTT=1.06` 明显优于其余算法 |
 | **Stride** | 100 | 90 | 190 | 1.90 | 670 | `L` 时间片用完后切出，`H` 凭借 10:1 的高权重迅速完成，但响应和周转均慢于 `PRIO_P` |
 | **RR** | 50 | 90 | 190 | 1.90 | 700 | 仅等 1 个时间片（50ms）即响应，随后与 `L` 按 1:1 轮转完成 |
+
+`SCHED=priority`（非抢占）与 `SCHED=priority_preempt`（抢占）实测对比截图如下：前者 `L` 一直运行到 `570ms` 结束后 `H` 才启动（`RT=430ms`）；后者 `L` 在 `t=140ms` 创建 `H` 并降回优先级 1 后，下一个时钟节拍（`t=150ms`）即被 `H` 抢占（`RT=10ms`、`WT=0ms`、`WTT=1.00`）：
+
+![PRIO_NP 错峰到达测试结果](./images/prio_np_preempt_cmp.png)
+
+![PRIO_P 错峰到达测试结果](./images/prio_p_preempt_cmp.png)
 
 ###### 测试 4：`user/sched_starve.c`（低优先级饥饿与公平性）
 
@@ -2139,61 +2149,40 @@ JOB 依次记录策略、用例、任务编号、PID、优先级、预计时长�
 
 ### 编译与运行方式
 
-合并模块一、模块二、模块三及 Challenge 1 代码后，在 `lab6/code` 目录下可以通过 `make build-priority && make qemu` 和 `make grade` 验证默认 Stride 调度器，也可以通过 `SCHED=` 参数切换不同调度算法运行 4 组优先级定量测试：
+合并基础模块（调度框架、RR、Stride）及 Challenge 1 全部扩展算法后，在 `lab6/code` 目录下通过统一的 `SCHED=` 编译参数切换调度类（默认 `SCHED=stride`，切换前先执行 `make clean` 避免复用旧目标文件）：
 
 ```bash
-# 默认 Stride 调度器验证与评分
+# 1. 基础模块验证与评分（默认 Stride，覆盖模块一/二/三）
 make clean && make build-priority && make qemu
-make grade
+make grade GDB="gdb-multiarch bin/kernel"
 
-# 非抢占式静态优先级（PRIO_NP）
+# 2. Challenge 1：FIFO / HRRN（成员一，T1/T2）
+make clean && make SCHED=fifo build-sched_test && make qemu
+make clean && make SCHED=hrrn build-sched_test && make qemu
+
+# 3. Challenge 1：SJF / SRTF（成员二，T3/T4）
+make clean && make SCHED=sjf CASE=3 build-schedtest && make qemu
+make clean && make SCHED=srtf CASE=4 build-schedtest && make qemu
+
+# 4. Challenge 1：非抢占 / 抢占静态优先级（成员三，4 组定量用例）
 make clean && make SCHED=priority build-sched_prio_order && make qemu
-make clean && make SCHED=priority build-sched_mixed && make qemu
 make clean && make SCHED=priority build-sched_preempt_cmp && make qemu
-make clean && make SCHED=priority build-sched_starve && make qemu
-
-# 抢占式静态优先级（PRIO_P）
-make clean && make SCHED=priority_preempt build-sched_prio_order && make qemu
-make clean && make SCHED=priority_preempt build-sched_mixed && make qemu
 make clean && make SCHED=priority_preempt build-sched_preempt_cmp && make qemu
-make clean && make SCHED=priority_preempt build-sched_starve && make qemu
 ```
 
-（默认 `SCHED=stride` 运行 Stride，指定 `SCHED=rr` / `SCHED=fifo` / `SCHED=hrrn` 可切换至其余算法。）联调时移除了 `print_ticks()` 中 `DEBUG_GRADE` 下 100 tick 的 `EOT` panic，保留 tick 统计输出；否则约 2 秒的 `priority` 测试会提前终止（详见功能模块一的第三次迭代）。
+（其余组合如 `SCHED=rr`、`CASE=3/4` 下的 `fifo`/`sjf`/`srtf` 以及 `sched_mixed`/`sched_starve` 均按相同方式切换运行。）联调后在 `kern/trap/trap.c` 的时钟中断分支中不再调用 `print_ticks()`，并在 `kern/process/proc.c` 中恢复 `init_main()` 返回 `0` 触发 `do_exit()` 的 `initproc exit.` 退出流程，使各测试运行结束后自动退出 QEMU 且不影响 `make grade`。
 
 ### 运行结果
 
-#### 1. Stride 调度器运行 `priority`
+#### 1. 基础模块整体评分（`make grade`）
 
-运行 `make clean && make build-priority && make qemu`：
+在默认 `SCHED=stride` 下运行官方评分脚本，联合验证调度框架（模块一）、RR 调度器（模块二）与 Stride 调度器（模块三）：
 
-可以看到输出了：
-```text
-sched class: stride_scheduler
-...
-child pid 7, acc 1516000, time 2010
-child pid 6, acc 1256000, time 2010
-child pid 5, acc 1000000, time 2010
-child pid 4, acc 752000, time 2010
-child pid 3, acc 504000, time 2010
-...
-sched result: 1 1 2 2 3
-all user-mode processes have quit.
-init check memory pass.
-```
-五个子进程的优先级依次为 1~5，累计执行次数之比约为 `1.00 : 1.49 : 1.98 : 2.49 : 3.01`，`sched result: 1 1 2 2 3` 与指导书示例一致，说明 Stride 调度器按优先级比例分配 CPU 时间，且退出后内存检查通过。
-
-#### 2. `make grade` 评分测试
-
-在 WSL 中执行以下命令，使用默认 Stride 配置和原评分脚本。
-
-```bash
-make grade GDB="gdb-multiarch bin/kernel"
-```
+![make grade 测试通过结果](./images/make_grade.png)
 
 ```text
 lab6 injection complete
-priority:                (3.2s)
+priority:                (3.0s)
   -check result:                               -RR Scheduler:                             OK
   -Stride Scheduler:                         OK
 OK
@@ -2201,44 +2190,63 @@ OK
 Total Score: 60/60
 ```
 
-#### 3. Challenge 1 非抢占式优先级排序与同优 FIFO 验证
+#### 2. 默认调度器运行演示（Stride 运行 `priority`）
 
-运行 `make clean && make SCHED=priority build-sched_prio_order && make qemu`：
+运行 `make clean && make build-priority && make qemu`：
 
-可以看到 `sched class: priority_np_scheduler`，6 个 200ms 任务按 `Task1(prio=5,190ms) -> Task3(prio=5,380ms) -> Task4(prio=3,580ms) -> Task0(prio=2,770ms) -> Task5(prio=2,960ms) -> Task2(prio=1,1160ms)` 依次完成，`ATT=673.33 ms`、`AWT=475.00 ms`、`ART=480.00 ms`、`AWTT=3.36`。优先级 5 的 `Task1` 先于 `Task3`，优先级 2 的 `Task0` 先于 `Task5`，且每个任务从 `FirstRun` 到 `Finish` 连续执行约 190~200ms 没有被打断，验证了高优先级优先、同优先级 FIFO 和非抢占连续运行三个特性。
-
-#### 4. Challenge 1 错峰到达抢占对比（`PRIO_NP` vs `PRIO_P`）
-
-分别以 `SCHED=priority` 和 `SCHED=priority_preempt` 编译运行 `sched_preempt_cmp`：
-
-**非抢占式静态优先级（`PRIO_NP`）：**
-
-可以看到 `L(prio=1)` 在 `t=140ms` 处创建高优先级任务 `H(prio=10)` 后并没有被抢占，一直运行到 `570ms` 结束，`H` 才在 `570ms` 开始运行，因此 `H` 的 `RT=430ms`、`WT=430ms`、`TT=530ms`、`WTT=5.30`，综合 `ATT=550.00 ms`、`AWTT=3.12`。
-
-**抢占式静态优先级（`PRIO_P`）：**
-
-可以看到同样在 `t=140ms` 处创建 `H(prio=10)` 后，`L` 降回优先级 1，下一个时钟节拍（`t=150ms`）`H` 立刻抢占 `L` 并连续运行到 `240ms` 结束，之后才恢复 `L` 执行到 `680ms`。`H` 的响应时间从 `430ms` 降到了 `10ms`，`WT=0ms`、`TT=100ms`、`WTT=1.00`，综合 `ATT` 从 `550.00ms` 降到 `390.00ms`，`AWTT` 从 `3.12` 降到 `1.06`，直接验证了抢占式与非抢占式优先级调度的核心差异。
-
----
-
-#### 5. Challenge 1 短任务到达时的抢占验证
-
-T4 第一轮的 SRTF 串口输出节选如下。
+![Stride 调度器运行 priority 结果](./images/stride.png)
 
 ```text
-sched class: SRTF_scheduler
-SW,0,0,3
-SW,5,3,4
-JOB,srtf,4,2,4,1,4,5,5,8,0,3
-SW,8,4,2
-SW,8,2,3
-JOB,srtf,4,1,3,1,30,0,0,32,3,29
-SUMMARY,32,4
+sched class: stride_scheduler
+++ setup timer interrupts
+kernel_execve: pid = 2, name = "priority".
+set priority to 6
+main: fork ok,now need to wait pids.
+set priority to 5
+set priority to 4
+set priority to 3
+set priority to 2
+set priority to 1
+child pid 7, acc 1648000, time 2010
+child pid 6, acc 1376000, time 2010
+child pid 5, acc 1100000, time 2010
+child pid 4, acc 824000, time 2010
+child pid 3, acc 552000, time 2010
+main: pid 3, acc 552000, time 2010
+main: pid 4, acc 824000, time 2010
+main: pid 5, acc 1100000, time 2010
+main: pid 6, acc 1376000, time 2010
+main: pid 7, acc 1648000, time 2010
+main: wait pids over
+sched result: 1 1 2 2 3
 all user-mode processes have quit.
 init check memory pass.
+kernel panic at kern/process/proc.c:675:
+    initproc exit.
 ```
 
-第 5 tick 的 SW 记录表明 PID 3 将 CPU 交给 PID 4。对应的 JOB 记录中，任务 2 的到达和首次调入均为 5，验证其首次响应为 0 tick。
+5 个优先级为 1~5 的子进程累计执行次数之比约为 `1.00 : 1.49 : 1.99 : 2.49 : 2.99`，`sched result: 1 1 2 2 3` 与指导书示例一致，退出后通过内存检查并触发 `initproc exit.` 正常结束。
+
+#### 3. Challenge 1 各扩展调度算法验证汇总
+
+- **FIFO 与 HRRN（2412591-贺翰林）**：分别以 `SCHED=fifo`、`SCHED=hrrn` 构建并运行 `user/sched_test.c`，启动日志正确显示 `FIFO_scheduler` / `HRRN_scheduler` 并通过内存检查。T1 中 FIFO 严格按到达顺序 `J0→J1→J2→J3` 执行；T2 中 HRRN 在等待时间积累后优先调度短作业，将平均等待时间由 `447.5 ms` 降至 `225.0 ms`、平均周转时间由 `570.0 ms` 降至 `360.0 ms`（完整测试数据见第四节 Challenge 1.1）。
+- **SJF 与 SRTF（2414034-丁欣怡）**：分别以 `SCHED=sjf`、`SCHED=srtf` 构建并运行 `user/schedtest.c`（T3/T4，每种组合重复五轮），全部正常退出并通过内存检查（完整数据见第四节 Challenge 1.5）。其中 T4 第一轮 SRTF 短任务到达抢占的串口输出节选如下：
+
+  ```text
+  sched class: SRTF_scheduler
+  SW,0,0,3
+  SW,5,3,4
+  JOB,srtf,4,2,4,1,4,5,5,8,0,3
+  SW,8,4,2
+  SW,8,2,3
+  JOB,srtf,4,1,3,1,30,0,0,32,3,29
+  SUMMARY,32,4
+  all user-mode processes have quit.
+  init check memory pass.
+  ```
+
+  第 5 tick 的 `SW` 记录表明 PID 3 将 CPU 交给 PID 4，任务 2 到达与首次调入均为 5，验证其首次响应为 0 tick。
+- **非抢占式与抢占式静态优先级（2412604-刘泽民）**：分别以 `SCHED=priority`、`SCHED=priority_preempt` 运行 4 组定量测试（`sched_prio_order`、`sched_mixed`、`sched_preempt_cmp`、`sched_starve`），全部无警告编译、正常退出并通过内存检查。同批到达时严格按优先级降序且同优 FIFO；错峰到达场景中，抢占式将高优先级任务 `H` 的响应时间由 `430 ms` 降至 `10 ms`、综合 `AWTT` 由 `3.12` 降至 `1.06`（完整对比表格与实测截图见第四节 Challenge 1.4）。
 
 ---
 

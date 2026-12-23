@@ -124,7 +124,7 @@ void interrupt_handler(struct trapframe *tf) {
         if (current != NULL) sched_class_proc_tick(current);
         // 计数到达 TICK_NUM 的整数倍时输出一次统计信息。
         if (ticks % TICK_NUM == 0) {
-            print_ticks();
+            // print_ticks();
             // // 累计统计输出次数；达到约定的 SHUTDOWN_AFTER 时关机。
             // if (++print_count == SHUTDOWN_AFTER) {
             //     sbi_shutdown();
