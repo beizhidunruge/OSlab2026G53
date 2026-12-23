@@ -1,4 +1,5 @@
 #include <proc.h>
+#include <sched_jobs.h>
 #include <kmalloc.h>
 #include <string.h>
 #include <sync.h>
@@ -678,6 +679,7 @@ do_exit(int error_code)
 
     bool intr_flag;
     local_intr_save(intr_flag);
+    sched_job_exit(current, error_code);
     current->state = PROC_ZOMBIE;
     current->exit_code = error_code;
     current->wait_state = 0;
@@ -1441,5 +1443,6 @@ lab6_set_burst(int pid, uint32_t burst)
         return -E_INVAL;
     }
     proc->burst_time = burst;
+    proc->remaining_time = burst;
     return 0;
 }

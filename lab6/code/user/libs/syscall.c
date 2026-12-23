@@ -91,3 +91,9 @@ int
 sys_lab6_set_burst(int64_t pid, uint64_t burst) {
     return syscall(SYS_lab6_set_burst, pid, burst);
 }
+
+int sys_lab6_job_ready(uint32_t id, uint32_t count, uint32_t delay, uint32_t burst, uint32_t priority)
+{
+    return syscall(SYS_lab6_job_ready, (uint64_t)id, (uint64_t)count,
+                   (uint64_t)delay, (uint64_t)burst, (uint64_t)priority);
+}

@@ -16,6 +16,7 @@
 #include <sync.h>
 #include <sbi.h>
 #include <proc.h>
+#include <sched_jobs.h>
 
 #define TICK_NUM 100
 
@@ -119,6 +120,7 @@ void interrupt_handler(struct trapframe *tf) {
         // 再累加计数，避免只计数而遗漏下一次事件设置。
         clock_set_next_event();
         ticks++;
+        sched_jobs_tick(ticks);
         if (current != NULL) sched_class_proc_tick(current);
         // 计数到达 TICK_NUM 的整数倍时输出一次统计信息。
         if (ticks % TICK_NUM == 0) {

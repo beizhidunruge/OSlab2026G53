@@ -14,4 +14,6 @@ int sys_gettime(void);
 void sys_lab6_set_priority(uint64_t priority);
 int sys_lab6_set_burst(int64_t pid, uint64_t burst);
 
+int sys_lab6_job_ready(uint32_t id, uint32_t count, uint32_t delay, uint32_t burst, uint32_t priority);
+
 #endif /* !__USER_LIBS_SYSCALL_H__ */

@@ -1,5 +1,5 @@
 PROJ	:= lab6
-# Scheduler class selected at build time: stride (default), rr, fifo, hrrn, priority, priority_preempt
+# Scheduler class selected at build time: stride (default), rr, sjf, srtf, fifo, hrrn, priority, priority_preempt
 SCHED	?= stride
 EMPTY	:=
 SPACE	:= $(EMPTY) $(EMPTY)
@@ -39,7 +39,8 @@ CFLAGS  := -mcmodel=medany -O2 -std=gnu99 -Wno-unused
 CFLAGS	+= -fno-builtin -Wall -nostdinc $(DEFS)
 CFLAGS	+= -fno-stack-protector -ffunction-sections -fdata-sections
 CFLAGS	+= -g
-CFLAGS	+= -DLAB6_SCHED=$(SCHED)
+CASE ?= 0
+CFLAGS	+= -DLAB6_SCHED=$(SCHED) -DLAB6_CASE=$(CASE)
 CTYPE	:= c S
 
 LD      := $(GCCPREFIX)ld

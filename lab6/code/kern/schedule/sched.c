@@ -1,6 +1,7 @@
 #include <list.h>
 #include <sync.h>
 #include <proc.h>
+#include <sched_jobs.h>
 #include <sched.h>
 #include <stdio.h>
 #include <string.h>
@@ -60,7 +61,11 @@ void sched_init(void)
     list_init(&timer_list);
 
     const char *sched_name = LAB6_SCHED_STR(LAB6_SCHED);
-    if (strcmp(sched_name, "fifo") == 0) {
+    if (strcmp(sched_name, "sjf") == 0) {
+        sched_class = &sjf_sched_class;
+    } else if (strcmp(sched_name, "srtf") == 0) {
+        sched_class = &srtf_sched_class;
+    } else if (strcmp(sched_name, "fifo") == 0) {
         sched_class = &fifo_sched_class;
     } else if (strcmp(sched_name, "hrrn") == 0) {
         sched_class = &hrrn_sched_class;
@@ -96,6 +101,10 @@ void wakeup_proc(struct proc_struct *proc)
             if (proc != current)
             {
                 sched_class_enqueue(proc);
+                if (current == idleproc || (sched_class->should_preempt &&
+                    sched_class->should_preempt(current, proc))) {
+                    current->need_resched = 1;
+                }
             }
         }
         else
@@ -137,6 +146,7 @@ void schedule(void)
         next->runs++;
         if (next != current)
         {
+            sched_job_switch(current, next);
             proc_run(next);
         }
     }

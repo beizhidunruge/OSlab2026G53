@@ -35,4 +35,6 @@ unsigned int gettime_msec(void);
 void lab6_setpriority(uint32_t priority);
 int lab6_setburst(int pid, uint32_t burst);
 
+int lab6_job_ready(uint32_t id, uint32_t count, uint32_t delay, uint32_t burst, uint32_t priority);
+
 #endif /* !__USER_LIBS_ULIB_H__ */
