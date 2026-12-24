@@ -6,7 +6,7 @@
 |------|------|
 | **实验名称** | Lab 6: 进程调度 |
 | **小组成员** | 2412591-贺翰林、2414034-丁欣怡、2412604-刘泽民 |
-| **完成日期** | 2026-12-20 |
+| **完成日期** | 2026-12-24 |
 
 ### 小组分工
 
@@ -151,19 +151,18 @@ lab5/lab6 的 `interrupt_handler()` 都在 `IRQ_S_TIMER` 分支中重新设置�
 case IRQ_S_TIMER:
     clock_set_next_event();
     ticks++;
+    sched_jobs_tick(ticks);
     if (current != NULL) sched_class_proc_tick(current);
-    if (ticks % TICK_NUM == 0) {
-        print_ticks();
-    }
+    // if (ticks % TICK_NUM == 0) print_ticks();  // 最终联调时注释，减少串口输出
     break;
 ```
 
-- 时钟事件仍由 `clock_set_next_event()` 重新武装，`ticks++` 和每 `TICK_NUM` 个 tick 的 `print_ticks()` 行为保持不变。
+- 时钟事件仍由 `clock_set_next_event()` 重新武装，`ticks++` 和 `sched_class_proc_tick(current)` 的调用保持不变。`sched_jobs_tick(ticks)` 是 Challenge 1 集成时加入的作业统计钩子。
 - `current == NULL` 时（进程调度框架初始化之前）只更新时钟和计数，不解引用空指针。
 - `current` 有效时调用 `sched_class_proc_tick(current)`。该函数在 `sched.c` 中已经实现：如果 `current != idleproc`，它调用当前调度类的 `proc_tick(rq, current)`；如果 `current == idleproc`，它直接设置 `idleproc->need_resched = 1`。
 - 本模块不在 `trap.c` 中写死 RR 或 Stride 的时间片策略，也不在中断处理函数中直接调用 `schedule()`。时间片是否耗尽、何时设置 `need_resched` 由具体调度类决定。
 - 其它中断原因分支和未知中断的打印逻辑保持不变。
-- 另外，`print_ticks()` 中实验三/五遗留的 `#ifdef DEBUG_GRADE` 调试分支会在第 100 tick 自动执行 `panic("EOT: kernel seems ok.")`。lab6 的 `priority` 测试需要运行约 2 秒（超过 100 tick），该分支会使 `make grade` 提前终止测试。联调后保留 `print_ticks()` 的 `cprintf("%d ticks\n", TICK_NUM)` 统计输出，移除该自动 panic；评分脚本和测试程序未改动。
+- 另外，`print_ticks()` 中实验三/五遗留的 `#ifdef DEBUG_GRADE` 调试分支会在第 100 tick 自动执行 `panic("EOT: kernel seems ok.")`。lab6 的 `priority` 测试需要运行约 2 秒（超过 100 tick），该分支会使 `make grade` 提前终止测试。联调后删除了该自动 panic；最终合并 Challenge 1 后，为减少测试串口输出，`IRQ_S_TIMER` 中的 `print_ticks()` 调用也被注释。评分脚本和测试程序未改动。
 
 ##### 3. `schedule()`：改为基于 `sched_class` 的通用调度流程
 
@@ -227,11 +226,14 @@ void schedule(void)
 | `dequeue(rq, proc)` | `schedule()` 在 `pick_next()` 选中非空进程后通过 `sched_class_dequeue()` 调用 | 把被选中的进程从就绪队列取出，维护进程的 `rq`、队列节点和 `proc_num` |
 | `pick_next(rq)` | `schedule()` 通过 `sched_class_pick_next()` 调用 | 按当前算法规则选择下一个可运行进程；运行队列为空时返回 `NULL`，只选择、不摘链 |
 | `proc_tick(rq, proc)` | 时钟中断通过 `sched_class_proc_tick()` 调用 | 消耗当前时间片；RR/Stride 在时间片耗尽时设置 `need_resched = 1`。非抢占式算法可将它实现为空操作 |
+| `should_preempt(running, ready)`（可选） | `wakeup_proc()` 在唤醒成功并入队后调用 | Challenge 1 的 SRTF 使用它判断新就绪进程是否比当前进程更短，从而请求抢占；未设置该回调的调度类将其视为 `NULL` |
+
+注：`should_preempt` 是 Challenge 1 为 SRTF 追加的可选扩展，模块一要求的五个核心回调及其调用语义保持不变。
 
 使用函数指针而不是在 `sched.c` 中直接写死固定调度函数，原因如下：
 
 1. **策略与机制分离**：`sched.c` 只负责“入队—选择—出队—切换”的通用流程，具体“选择谁”和“时间片如何消耗”由调度类实现。调度算法可以独立编写和修改，通用流程不需要知道算法内部细节。
-2. **可扩展性**：新增 RR、Stride、FIFO、HRRN 等算法时，只需新增一个实现五个回调的 `struct sched_class` 实例，再把 `sched_class` 指针指向它，不需要改动 `schedule()`、`wakeup_proc()`、进程创建和中断处理的代码。
+2. **可扩展性**：新增 RR、Stride、FIFO、HRRN 等算法时，只需新增一个实现五个核心回调（SRTF 另设可选的 `should_preempt`）的 `struct sched_class` 实例，再把 `sched_class` 指针指向它，不需要改动 `schedule()`、`wakeup_proc()`、进程创建和中断处理的代码。
 3. **运行时可切换**：`sched.c` 通过全局 `sched_class` 指针调用接口，切换算法只需要改变这个指针的指向；具体算法内部的函数可以保持 `static`，只暴露调度类结构体。
 4. **类似面向对象的设计**：函数指针相当于把一组操作封装成调度类对象，`schedule()` 通过统一接口调用，体现了 C 语言中对多态和“高内聚、低耦合”的模拟。函数指针调用开销相对于进程上下文切换和调度本身很小。
 
@@ -676,7 +678,7 @@ void schedule(void);                          // 改为基于 sched_class 框架
   5. `proc_run()` 和 `switch_to()` 如何完成实际的上下文切换。
 ````
 
-> 说明：该提示词用于模块一三处主体修改；与模块二、模块三联合调试后，将 `lab6_priority` 初值由 0 调整为 1，并移除了 `print_ticks()` 中 `DEBUG_GRADE` 下的自动 panic，详见第三次迭代。
+> 说明：该提示词用于模块一三处主体修改；与模块二、模块三联合调试后，将 `lab6_priority` 初值由 0 调整为 1，并移除了 `print_ticks()` 中 `DEBUG_GRADE` 下的自动 panic，详见第三次迭代。最终合并 Challenge 1 时，`IRQ_S_TIMER` 中的 `print_ticks()` 调用被注释并增加 `sched_jobs_tick(ticks)` 作业统计钩子，`struct sched_class` 末尾增加可选 `should_preempt` 供 SRTF 使用；这些是后续扩展，不改变本提示词要求的 `clock_set_next_event()`、`ticks++`、`sched_class_proc_tick(current)` 三个核心动作。
 
 #### 实现迭代过程
 
@@ -740,7 +742,7 @@ kern/schedule/sched.c:55: undefined reference to `default_sched_class'
 **遇到的问题与解决策略：**
 
 - **问题1：`alloc_proc()` 的 `lab6_priority` 初值为 0。** 新建进程（尤其是 `fork()` 后尚未调用 `lab6_set_priority()` 的子进程）会以零优先级首次进入就绪队列；模块三的 Stride 实现为处理零优先级采用 `BIG_STRIDE` 作为步长，可能使进程在首次被选中时产生较大的 Stride 偏移。解决：将 `alloc_proc()` 中的 `lab6_priority` 初值改为 1，为未显式设置优先级的进程提供正的默认权重，同时保留 Stride 对零优先级的除零保护，`lab6_set_priority(0)` 仍会归一化为 1。
-- **问题2：`make grade` 在 100 tick 处被 `DEBUG_GRADE` 的 EOT 调试分支截断。** 合并后运行 `make grade` 时，RR/Stride 调度类测试和输出检查通过，但评分脚本定义的 `DEBUG_GRADE` 使 `print_ticks()` 在 100 tick 时执行 `panic("EOT: kernel seems ok.")`，而 `priority` 测试需要运行约 2 秒（超过 100 tick），因此无法到达 `all user-mode processes have quit.` 等检查点。解决：删除 `print_ticks()` 中实验三/五遗留的 `#ifdef DEBUG_GRADE` 自动 panic 代码，保留每 `TICK_NUM` 个 tick 的 `cprintf("%d ticks\n", TICK_NUM)` 统计输出；不修改评分脚本和测试程序。
+- **问题2：`make grade` 在 100 tick 处被 `DEBUG_GRADE` 的 EOT 调试分支截断。** 合并后运行 `make grade` 时，RR/Stride 调度类测试和输出检查通过，但评分脚本定义的 `DEBUG_GRADE` 使 `print_ticks()` 在 100 tick 时执行 `panic("EOT: kernel seems ok.")`，而 `priority` 测试需要运行约 2 秒（超过 100 tick），因此无法到达 `all user-mode processes have quit.` 等检查点。解决：删除 `print_ticks()` 中实验三/五遗留的 `#ifdef DEBUG_GRADE` 自动 panic 代码，保留每 `TICK_NUM` 个 tick 的 `cprintf("%d ticks\n", TICK_NUM)` 统计输出；不修改评分脚本和测试程序。（后续合并 Challenge 1 时为减少串口输出又将该调用注释，最终代码不再打印 `100 ticks`。）
 - **问题3：合并后 `sched_init()` 的调度类选择。** 模块三已将 `sched_init()` 从 `default_sched_class` 切换为 `stride_sched_class`；本模块未修改该选择，`schedule()`、`wakeup_proc()` 和中断处理通过 `sched_class` 指针自动适配，无需改动通用代码。
 
 **最终验证结果：**
@@ -1415,16 +1417,16 @@ while (le != &(rq->run_list)) {
 return best;
 ```
 
-为了在不修改原有 lab6 默认行为的情况下测试新算法，`Makefile` 增加了 `SCHED` 变量，默认值为 `stride`；`sched_init()` 根据编译宏使用 `strcmp` 选择 `fifo`、`hrrn`、`rr` 或 `stride`，遇到未知值会 `panic`。测试时分别执行：
+为了在不修改原有 lab6 默认行为的情况下测试新算法，`Makefile` 增加了 `SCHED` 变量，默认值为 `stride`；`sched_init()` 根据编译宏选择调度类，当前包括 `fifo`、`rr`、`sjf`、`hrrn`、`srtf`、`priority` 和 `priority_preempt`，遇到未知值会 `panic`。本部分 T1/T2 使用的命令为：
 
 ```text
-make clean
-make build-sched_test SCHED=fifo
-make clean
-make build-sched_test SCHED=hrrn
+make clean && make SCHED=fifo build-sched_test && make qemu
+make clean && make SCHED=rr build-sched_test && make qemu
+make clean && make SCHED=sjf build-sched_test && make qemu
+make clean && make SCHED=hrrn build-sched_test && make qemu
 ```
 
-然后运行 QEMU 中的 `user/sched_test.c`。更换 `SCHED` 时先清理旧目标文件，避免 `sched.o` 仍使用上一次的编译宏；默认 `stride` 下的 `make grade` 不受该选项影响。
+每次更换 `SCHED` 都先执行 `make clean`，避免 `sched.o` 仍使用上一次的编译宏；`make qemu` 运行 `user/sched_test.c`，测试结束打印 `initproc exit.` 后自动退出。默认 `stride` 下的 `make grade` 不受这些选项影响。
 
 ##### 规格和提示词的写法
 
@@ -1634,39 +1636,62 @@ int lab6_set_burst(int pid, uint32_t burst);
 
 ##### 测试用例与结果
 
-测试程序为 `user/sched_test.c`。它在运行开始时先校准用户态循环工作量与毫秒的换算，使每个作业的实际工作量与其预计 burst 成比例；父进程设置自己较大的 `burst_time`，避免它的 `wait` 循环影响作业对比。测试中的时间均由用户态 `gettime_msec()` 测量，单位为毫秒（1 tick = 10 ms）。下表中的等待时间按 `start - arrival` 计算（即首次响应时间），周转时间按 `finish - arrival` 计算，完成顺序按 `finish` 排序。
+测试程序为 `user/sched_test.c`。它在运行开始时先校准用户态循环工作量与毫秒的换算，使每个作业的实际工作量与其预计 burst 成比例；父进程设置自己较大的 `burst_time`，避免它的 `wait` 循环影响作业对比。测试中的时间均由用户态 `gettime_msec()` 测量，单位为毫秒（1 tick = 10 ms）。下表中的等待时间按 `start - arrival` 计算（即首次响应时间），周转时间按 `finish - arrival` 计算，完成顺序按 `finish` 排序。下表中的数值取自本节末尾的四张成员一实际运行截图；每次运行受校准和 QEMU 输出开销影响，绝对毫秒数会有小幅波动。
 
-在 `SCHED=fifo` 和 `SCHED=hrrn` 两种配置下均通过 `make clean` + `make build-sched_test` 编译链接，启动日志分别显示 `sched class: FIFO_scheduler` 和 `sched class: HRRN_scheduler`，两个测试场景均正常结束。
+**测试步骤：**
 
-**T1 场景**：四个作业同时到达，依次为 J0（30 ticks）、J1（10 ticks）、J2（5 ticks）、J3（20 ticks）。因为都在同一 tick 之前 `fork` 并入队，FIFO 的完成顺序就是到达顺序；RR、HRRN 则根据时间片或响应比选择。结果如下（等待时间和周转时间按相对时间计算）：
+1. 进入 `lab6/code`，执行 `make clean`，然后按上一节命令构建并运行当前 `SCHED` 的 `sched_test` 程序。每次切换 `SCHED` 前都重新执行 `make clean`。
+2. 分别对 `SCHED=fifo`、`SCHED=rr`、`SCHED=sjf`、`SCHED=hrrn` 重复步骤 1；确认启动行显示对应的 `FIFO_scheduler`、`RR_scheduler`、`SJF_scheduler`、`HRRN_scheduler`。
+3. 记录 T1、T2 的 `[T1]`/`[T2]` 作业行，按 `finish` 排序得到完成顺序，并按 `start - arrival`、`finish - arrival` 计算等待和周转时间。T2 的到达时刻由控制进程按 0/100/200/300 ms 触发。
+4. 观察测试结束：输出应包含 `[sched] test done`、`all user-mode processes have quit.`、`init check memory pass.`，随后 `initproc exit.` 触发关机路径，QEMU 自动退出。
+5. 恢复默认调度器：执行 `make clean && make build-priority && make qemu`，再执行 `make grade`，确认基础模块回归仍为 `Total Score: 60/60`。
+
+> 说明：`make qemu` 使用 Makefile 的 QEMU 目标；`run-*` 目标依赖 Spike，在当前环境不可用，因此本部分统一使用 `make qemu`。最终集成的 `init_main()` 返回 0 触发 `initproc exit.` 后，`panic` 路径会调用 `sbi_shutdown()`，所以命令无需另加 timeout。
+
+在 `SCHED=fifo`、`SCHED=rr`、`SCHED=sjf`、`SCHED=hrrn` 四种配置下均通过 `make clean` + `make SCHED=... build-sched_test` 编译链接，启动日志分别显示 `FIFO_scheduler`、`RR_scheduler`、`SJF_scheduler`、`HRRN_scheduler`，两个测试场景均正常结束。RR 的 T1 用于对照，T2 因控制进程在 RR 下会被抢占，不作为正式到达控制实验；T2 的正式比较对象为 FIFO、SJF、HRRN。
+
+**T1 场景**：四个作业同时到达，依次为 J0（30 ticks）、J1（10 ticks）、J2（5 ticks）、J3（20 ticks）。因为都在同一 tick 之前 `fork` 并入队，FIFO 的完成顺序就是到达顺序；RR、SJF、HRRN 则根据时间片、预计服务时间或响应比选择。结果如下（等待时间和周转时间按相对时间计算）：
 
 | 调度器 | 完成顺序 | 各作业等待时间 J0/J1/J2/J3 (ms) | 平均等待 (ms) | 平均周转 (ms) |
 |--------|----------|----------------------------------|---------------|---------------|
-| FIFO | J0→J1→J2→J3 | 0 / 270 / 370 / 410 | 262.5 | 407.5 |
-| RR | J2→J1→J3→J0 | 0 / 50 / 100 / 150 | 75.0 | 412.5 |
-| HRRN | J0→J2→J1→J3 | 0 / 350 / 300 / 450 | 275.0 | 435.0 |
+| FIFO | J0→J1→J2→J3 | 0 / 250 / 330 / 380 | 240.0 | 372.5 |
+| RR | J2→J1→J3→J0 | 10 / 60 / 110 / 150 | 82.5 | 395.0 |
+| SJF | J2→J1→J3→J0 | 290 / 40 / 0 / 130 | 115.0 | 250.0 |
+| HRRN | J0→J2→J1→J3 | 0 / 310 / 270 / 400 | 245.0 | 390.0 |
 
 T1 说明：
 
 - FIFO 严格按到达顺序运行，长作业 J0 先运行到完成，后面的作业等待。
-- RR 的时间片抢占使短作业提前得到 CPU，J1/J2/J3 的首次响应更快，平均等待时间最低，但平均周转时间与 FIFO 接近，并存在切换开销。
-- HRRN 在全体同时到达时，初始等待时间均为 0，响应比都为 1，按队列顺序选择 J0（长作业）。J0 完成后，J2（burst 最大且等待时间相同）具有最高的响应比，因此顺序变为 J0→J2→J1→J3。这个用例也说明 HRRN 并非在所有同时到达场景下都优于 FIFO：它的优势取决于**等待时间已经积累起来之后**的重新选择。
+- SJF 按 `burst_time` 从短到长选择，完成顺序为 J2（5）→J1（10）→J3（20）→J0（30），平均等待和平均周转都明显低于 FIFO；它是非抢占的，长作业会一直等到短作业全部结束。
+- RR 的时间片抢占使短作业提前得到 CPU，平均等待时间最低（82.5 ms），但时间片切换和长作业 J0 的多次运行使平均周转时间高于 SJF。
+- HRRN 在全体同时到达时，初始等待时间均为 0，响应比都为 1，按队列顺序选择 J0（长作业）。J0 完成后，J2 因 burst 最小、响应比最高而被选中，随后是 J1、J3，完成顺序为 J0→J2→J1→J3。本组截图中 HRRN 的平均等待（245.0 ms）和平均周转（390.0 ms）略高于 FIFO（240.0 ms、372.5 ms），明显高于 SJF，说明 HRRN 不是纯 SJF：初始同时到达时响应比相同，先执行队首长作业 J0，等待时间的影响要到后续选择才体现。
 
 **T2 场景**：J0（40 ticks）在 0 tick 到达；J1、J2、J3（各 5 ticks）分别在 10、20、30 ticks 到达。控制进程在到达时刻通过 fork 产生新作业，并忙等待到下一个到达时刻；任务全部创建后控制进程进入 `wait`，此时队中已有长作业和逐步到达的短作业。结果如下：
 
 | 调度器 | 完成顺序 | 各作业等待时间 J0/J1/J2/J3 (ms) | 平均等待 (ms) | 平均周转 (ms) |
 |--------|----------|----------------------------------|---------------|---------------|
-| FIFO | J0→J1→J2→J3 | 300 / 550 / 500 / 440 | 447.5 | 570.0 |
-| HRRN | J1→J2→J3→J0 | 450 / 200 / 150 / 100 | 225.0 | 360.0 |
+| FIFO | J0→J1→J2→J3 | 300 / 520 / 460 / 410 | 422.5 | 532.5 |
+| SJF | J1→J2→J3→J0 | 420 / 200 / 140 / 80 | 210.0 | 320.0 |
+| HRRN | J1→J2→J3→J0 | 440 / 200 / 140 / 90 | 217.5 | 342.5 |
 
 T2 说明：
 
 - FIFO 在控制进程让出 CPU 后直接选择队首的 J0，长作业先运行，它后面的短作业必须等它完成，短作业等待时间和平均周转时间较大。
-- HRRN 在控制进程让出 CPU 时，J1、J2、J3 的等待时间分别已积累约 20、10、0 ticks，而 burst 只有 5 ticks，响应比明显高于 J0（40 ticks），因此优先运行短作业；J0 的等待时间略长，但由于等待时间增长，它最终仍会获得 CPU，没有无限饥饿。
-- 与 FIFO 相比，HRRN 在本例中把平均等待从 447.5 ms 降到 225.0 ms，把平均周转从 570.0 ms 降到 360.0 ms，代价是长作业 J0 的等待从 300 ms 增加到 450 ms。这正是 HRRN “照顾短作业但通过等待老化避免饥饿”的折中。
-- T2 的到达控制依赖控制进程忙等待，RR 下控制进程本身会被时间片抢占，因此 T2 的正式对比只使用非抢占的 FIFO/HRRN；T1 则可同时比较 FIFO、RR、HRRN。
+- SJF 在控制进程让出 CPU 时选择 burst 最小的 J1，随后 J2、J3、J0，平均等待从 FIFO 的 422.5 ms 降到 210.0 ms。
+- HRRN 在控制进程让出 CPU 时，J1、J2、J3 的等待时间分别已积累约 20、10、0 ticks，而 burst 只有 5 ticks，响应比明显高于 J0（40 ticks），因此同样优先运行短作业；J0 的等待时间增加到 440 ms，但由于等待时间增长，它最终仍会获得 CPU，没有无限饥饿。
+- T2 中 SJF 与 HRRN 的完成顺序相同，因为本例的短作业 burst 相同且数量有限；HRRN 的价值在于长作业等待越久响应比越高，避免 SJF 在持续短作业到达时可能出现的长期饥饿，这一性质需要更长或连续到达的对照场景才能充分体现。
 
-开展 T1/T2 测试时，SJF/SRTF 尚未合入，因此这里的 T1/T2 定量对比使用了已实现的 FIFO、RR、HRRN；本组分工中的 T1（FIFO/RR/SJF）和 T2（FIFO/SJF/HRRN）在合并 SJF/SRTF 后，可复用同一个测试程序补充对比。测试结果会随 QEMU 运行环境、校准结果和输出开销有小幅波动，但 FIFO 的顺序性和 HRRN 的响应比选择顺序稳定。
+**测试截图：**
+
+![FIFO 调度器 T1/T2 运行结果](./images/fifo_t1_t2.png)
+
+![RR 调度器运行结果（T1 为正式对照，T2 不作为正式结论）](./images/rr_t1.png)
+
+![SJF 调度器 T1/T2 运行结果](./images/sjf_t1_t2.png)
+
+![HRRN 调度器 T1/T2 运行结果](./images/hrrn_t1_t2.png)
+
+本部分 T1 的正式分工对照为 FIFO、RR、SJF，T2 为 FIFO、SJF、HRRN；表中另保留 HRRN 的 T1 结果作为补充。SRTF 的抢占场景由成员二的 T3/T4 实验覆盖。上述测试程序最初用于 FIFO、HRRN 与 RR 的对比；SJF/SRTF 合入后，在不修改 FIFO/HRRN 调度类的前提下，只通过切换 `SCHED=sjf` 复用同一个 `user/sched_test.c` 追加了 SJF 对照，并补充了对应数据。测试结果会随 QEMU 运行环境、校准结果和输出开销有小幅波动，但 FIFO 的顺序性和 HRRN 的响应比选择顺序稳定。
 
 修改完成后，在默认 `stride` 下重新执行 `make clean`、`make -j4` 和 `make grade`，结果为 `[Test RR Scheduler] PASS`、`[Test Stride Scheduler] PASS`、`check output: OK`、`Total Score: 60/60`；新增的 FIFO/HRRN 程序没有破坏原有 lab6 回归测试。
 
@@ -1676,14 +1701,15 @@ T2 说明：
 2. **非抢占语义的实现**：如果直接复用 RR 的 `proc_tick()`（递减 `time_slice` 并在耗尽时设置 `need_resched`），FIFO/HRRN 会变成时间片轮转。修正：两个调度类的 `proc_tick()` 都是空操作，只有进程退出、阻塞或主动让出时才通过通用 `schedule()` 切换。
 3. **HRRN 响应比计算中的并列与除零**：`burst_time == 0` 时如果直接做除法会除零；响应比相等的进程如果比较逻辑不稳定，可能导致顺序抖动。修正：`burst_time` 为 0 时按 1 处理；使用 64 位交叉相乘比较；使用严格大于号保持队列中先入队者优先。
 4. **调度类切换的构建配置**：Makefile 的 `SCHED` 宏改变后，若 `sched.c` 没有重新编译，会继续使用上一次的调度类。修正：测试前执行 `make clean`，并在报告中明确测试命令；`SCHED` 的默认值保持 `stride`，确保原有 `make grade` 仍通过。
-5. **T2 在 RR 下无法保持到达控制**：控制进程在忙等待期间可能被 RR 抢占，短作业会提前运行，导致 T2 的“到达时间”失去控制。修正：报告明确 T2 只对非抢占的 FIFO/HRRN 做正式比较，T1 用于比较 FIFO、RR、HRRN。
+5. **T2 在 RR 下无法保持到达控制**：控制进程在忙等待期间可能被 RR 抢占，短作业会提前运行，导致 T2 的“到达时间”失去控制。修正：报告明确 T2 只对非抢占的 FIFO/SJF/HRRN 做正式比较，T1 用于比较 FIFO、RR、SJF（并保留 HRRN 对照）。
+6. **合入 SJF/SRTF 后的测试复用**：成员二合入 `sched_sjf`/`sched_srtf` 后，`SCHED` 增加了 `sjf`、`srtf` 等取值；本部分保持 FIFO/HRRN 调度类不变，复用 `user/sched_test.c` 追加 SJF 的 T1/T2 对照。SRTF 需要 `remaining_time` 和可选的抢占回调，其抢占场景由成员二的 T3/T4 测试覆盖。
 
 ##### 适用范围与小结
 
 - **FIFO** 实现简单、到达顺序公平，在作业长度相近或强调先来后到的场景下容易理解；但对短作业不利，长作业在前会造成明显的护航效应，短作业等待时间和平均周转时间大。对有限作业集合不会饥饿，但响应时间可能很差。
 - **HRRN** 在非抢占算法中兼顾了短作业和等待时间，短作业获得更高响应比，长作业等待越久响应比越高，能缓解 SJF 可能造成的长作业饥饿；但需要预计服务时间（实际系统中通常来自历史运行时间的指数平滑或用户提示），预测偏差会影响选择，且每次选择需要扫描队列，复杂度为 O(n)。它更适合可以估计执行时间的批处理型作业。
 - **RR** 通过时间片抢占改善短作业的首次响应和平均等待，但引入切换开销，且时间片大小会显著影响响应时间和吞吐量。
-- 本部分完整实现了 FIFO、HRRN 两个非抢占式扩展调度类及可重复的 T1/T2 测试。与成员二 SJF/SRTF 的横向对比、与成员三优先级算法的响应时间对比，可在其调度类合入后直接复用 `user/sched_test.c` 的用例数据继续补充。
+- 本部分完整实现了 FIFO、HRRN 两个非抢占式扩展调度类及可重复的 T1/T2 测试。合并 SJF/SRTF 后，T1/T2 已补充 SJF 对照；SRTF 的抢占场景由成员二 T3/T4 覆盖，优先级算法的定量对比如见 1.4。
 
 ---
 
@@ -2131,7 +2157,7 @@ SJF 适合可预估的批处理任务，SRTF 适合短任务错峰到达且要�
 
 ##### 复现方法
 
-在 Lab 6 的代码目录执行下列命令。每次切换编译配置前清理旧目标。每条命令对应一个组合，启动后运行至内存检查通过，用 Ctrl+A 再按 X 退出 QEMU。每种组合重复五次。
+在 Lab 6 的代码目录执行下列命令。每次切换编译配置前清理旧目标。每条命令对应一个组合，启动后运行至内存检查通过，最终由 `initproc exit.` 触发关机路径自动退出；如需提前终止，可按 Ctrl+A 再按 X。每种组合重复五次。
 
 ```bash
 make clean && make SCHED=fifo CASE=3 build-schedtest && make qemu
@@ -2154,13 +2180,17 @@ JOB 依次记录策略、用例、任务编号、PID、优先级、预计时长�
 ```bash
 # 1. 基础模块验证与评分（默认 Stride，覆盖模块一/二/三）
 make clean && make build-priority && make qemu
-make grade GDB="gdb-multiarch bin/kernel"
+make grade
+# 如果本机 GDB 出现 RISC-V 寄存器包解析异常，改用：
+# make grade GDB="gdb-multiarch bin/kernel"
 
-# 2. Challenge 1：FIFO / HRRN（成员一，T1/T2）
+# 2. Challenge 1：FIFO / RR / SJF / HRRN（成员一，T1/T2；user/sched_test.c）
 make clean && make SCHED=fifo build-sched_test && make qemu
+make clean && make SCHED=rr build-sched_test && make qemu
+make clean && make SCHED=sjf build-sched_test && make qemu
 make clean && make SCHED=hrrn build-sched_test && make qemu
 
-# 3. Challenge 1：SJF / SRTF（成员二，T3/T4）
+# 3. Challenge 1：SJF / SRTF（成员二，T3/T4；user/schedtest.c）
 make clean && make SCHED=sjf CASE=3 build-schedtest && make qemu
 make clean && make SCHED=srtf CASE=4 build-schedtest && make qemu
 
@@ -2170,7 +2200,7 @@ make clean && make SCHED=priority build-sched_preempt_cmp && make qemu
 make clean && make SCHED=priority_preempt build-sched_preempt_cmp && make qemu
 ```
 
-（其余组合如 `SCHED=rr`、`CASE=3/4` 下的 `fifo`/`sjf`/`srtf` 以及 `sched_mixed`/`sched_starve` 均按相同方式切换运行。）联调后在 `kern/trap/trap.c` 的时钟中断分支中不再调用 `print_ticks()`，并在 `kern/process/proc.c` 中恢复 `init_main()` 返回 `0` 触发 `do_exit()` 的 `initproc exit.` 退出流程，使各测试运行结束后自动退出 QEMU 且不影响 `make grade`。
+（其余组合如 `CASE=3/4` 下的 `fifo`/`sjf`/`srtf` 以及 `sched_mixed`/`sched_starve` 均按相同方式切换运行。）联调后在 `kern/trap/trap.c` 的时钟中断分支中注释了 `print_ticks()` 调用以保持串口输出整洁，并在 `kern/process/proc.c` 中恢复 `init_main()` 返回 `0` 触发 `do_exit()` 的 `initproc exit.` 退出流程；`panic` 路径会调用 `sbi_shutdown()`，使各测试运行结束后自动退出 QEMU 且不影响默认 `make grade`（本环境实测 `make grade` 为 60/60）。
 
 ### 运行结果
 
@@ -2229,7 +2259,7 @@ kernel panic at kern/process/proc.c:675:
 
 #### 3. Challenge 1 各扩展调度算法验证汇总
 
-- **FIFO 与 HRRN（2412591-贺翰林）**：分别以 `SCHED=fifo`、`SCHED=hrrn` 构建并运行 `user/sched_test.c`，启动日志正确显示 `FIFO_scheduler` / `HRRN_scheduler` 并通过内存检查。T1 中 FIFO 严格按到达顺序 `J0→J1→J2→J3` 执行；T2 中 HRRN 在等待时间积累后优先调度短作业，将平均等待时间由 `447.5 ms` 降至 `225.0 ms`、平均周转时间由 `570.0 ms` 降至 `360.0 ms`（完整测试数据见第四节 Challenge 1.1）。
+- **FIFO 与 HRRN（2412591-贺翰林，含 T1/T2 的 RR/SJF 对照）**：分别以 `SCHED=fifo`、`SCHED=rr`、`SCHED=sjf`、`SCHED=hrrn` 构建并运行 `user/sched_test.c`（T1/T2），启动日志正确显示 `FIFO_scheduler` / `RR_scheduler` / `SJF_scheduler` / `HRRN_scheduler`，均通过内存检查。T1 中 FIFO 按到达顺序 `J0→J1→J2→J3` 完成，平均等待 240.0 ms；RR 与 SJF 的平均等待分别降至 82.5 ms、115.0 ms；HRRN 因初始响应比相同而先运行 J0，平均等待 245.0 ms，略高于 FIFO。T2 中 SJF 与 HRRN 都优先执行短作业，平均等待分别为 210.0 ms、217.5 ms，显著低于 FIFO 的 422.5 ms；HRRN 通过等待时间老化保证 J0 最终获得 CPU（完整测试数据、步骤和截图见第四节 Challenge 1.1）。
 - **SJF 与 SRTF（2414034-丁欣怡）**：分别以 `SCHED=sjf`、`SCHED=srtf` 构建并运行 `user/schedtest.c`（T3/T4，每种组合重复五轮），全部正常退出并通过内存检查（完整数据见第四节 Challenge 1.5）。其中 T4 第一轮 SRTF 短任务到达抢占的串口输出节选如下：
 
   ```text
