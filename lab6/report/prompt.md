@@ -815,6 +815,8 @@ int lab6_set_burst(int pid, uint32_t burst);
 - 不修改评分脚本、注入脚本或已有测试程序；测试日志不提交到仓库。
 ````
 
+> 集成说明：以上为成员一负责的 FIFO/HRRN 实现提示词。合入成员二的 SJF/SRTF 后，本部分在不修改 FIFO/HRRN 调度类实现的前提下，复用 `user/sched_test.c` 通过 `SCHED=sjf` 追加了 T1/T2 的 SJF 对照，并在报告中补充了测试步骤。
+
 ## Challenge 1：SJF、SRTF 与任务同步实验
 
 **负责人：** 2414034-丁欣怡
